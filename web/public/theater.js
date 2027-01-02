@@ -1124,7 +1124,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     buildDetailFilmstrip(item);
     // Hide the empty pixel-loop & filmstrip stage when a star genuinely has no archived 15x15 pixel cutouts
     // (avoiding blank "NO EPOCH FRAME" boxes while explaining honestly why photometry-only stars lack raw stamps!)
-    const hasRealFrames = Boolean(t.detailBaselineCache?.hasReal);
+    const hasMoverMovie = Boolean(item?.moverMovie && Array.isArray(item.moverMovie.frames) && item.moverMovie.frames.length >= 2);
+    const hasRealFrames = Boolean(t.detailBaselineCache?.hasReal) || hasMoverMovie;
     if (detailLoopBoxEl) detailLoopBoxEl.hidden = !hasRealFrames;
     if (detailStripWrapEl) detailStripWrapEl.hidden = !hasRealFrames;
     if (!hasRealFrames && popoutStatusBox && !item.hasNativeCutout) {
@@ -1231,6 +1232,21 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   }
 
   function buildDetailSteps(item, showAllExposures = false) {
+    if (item?.moverMovie && Array.isArray(item.moverMovie.frames) && item.moverMovie.frames.length >= 2) {
+      return item.moverMovie.frames.map((f, i) => ({
+        hours: Number(f.hours || 0),
+        relFlux: 1,
+        dxPx: 0,
+        dyPx: 0,
+        ditherCount: 1,
+        ditherGlitch: false,
+        dqMasked: false,
+        frame: null,
+        moverFrameIdx: i,
+        moverSnr: Number(f.snr || 0),
+        repIdx: i,
+      }));
+    }
     if (!showAllExposures) return buildDetailVisits(item);
     const pts = item?.lightCurve || [];
     const stamps = Array.isArray(item?.epochStamps) ? item.epochStamps : [];
@@ -1443,12 +1459,184 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         renderDetailFrame(item, idx, t.detailClockHours);
       });
       detailFilmstripEl.appendChild(cell);
-      if (v.frame && baseInfo.hasReal) {
+      if (item?.moverMovie && Number.isInteger(v.moverFrameIdx)) {
+        paintMoverZoomPatch(c.getContext('2d'), 36, item.moverMovie, v.moverFrameIdx);
+      } else if (v.frame && baseInfo.hasReal) {
         paintDetailPixelGrid(c.getContext('2d'), 36, v.frame, baseInfo, 'diff', idx === baseInfo.minIdx);
       } else {
         drawIsolatedSingleStar(c.getContext('2d'), 36, item, v.relFlux, -1, false, v.repIdx);
       }
       t.detailStripCanvases.push({ cell, idx });
+    }
+  }
+
+  function decodeMoverB64(b64) {
+    if (!b64 || typeof b64 !== 'string') return null;
+    try {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  function getMoverBaseCanvas(movie) {
+    if (!movie || !movie.baseSkyB64) return null;
+    if (movie._baseCanvas) return movie._baseCanvas;
+    const bytes = decodeMoverB64(movie.baseSkyB64);
+    const w = Number(movie.width || 180);
+    const h = Number(movie.height || 180);
+    if (!bytes || bytes.length !== w * h) return null;
+    const off = document.createElement('canvas');
+    off.width = w;
+    off.height = h;
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(w, h);
+    for (let i = 0; i < bytes.length; i++) {
+      const n = bytes[i] / 255;
+      const k = i * 4;
+      // Cool deep-space silver-blue starfield so warm amber asteroid pixels pop crisply on top
+      img.data[k] = Math.round(7 + Math.pow(n, 1.15) * 195);
+      img.data[k + 1] = Math.round(10 + Math.pow(n, 1.05) * 212);
+      img.data[k + 2] = Math.round(18 + n * 234);
+      img.data[k + 3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+    movie._baseCanvas = off;
+    return off;
+  }
+
+  function paintMoverSkyMapAndPatch(c, s, movie, frameIdx) {
+    if (!c || !movie) return;
+    c.clearRect(0, 0, s, s);
+    c.fillStyle = '#070a12';
+    c.fillRect(0, 0, s, s);
+    const baseCanvas = getMoverBaseCanvas(movie);
+    const w = Number(movie.width || 180);
+    const h = Number(movie.height || 180);
+    if (baseCanvas) {
+      c.imageSmoothingEnabled = false;
+      c.drawImage(baseCanvas, 0, 0, s, s);
+    }
+    const frames = Array.isArray(movie.frames) ? movie.frames : [];
+    if (frames.length === 0) return;
+    const fi = Math.max(0, Math.min(frames.length - 1, frameIdx));
+    const sx = s / w;
+    const sy = s / h;
+
+    // Subtle full trajectory guide + bright trail behind current asteroid position
+    if (frames.length >= 2) {
+      c.save();
+      c.strokeStyle = 'rgba(255, 210, 128, 0.25)';
+      c.lineWidth = 1;
+      c.setLineDash([3, 3]);
+      c.beginPath();
+      frames.forEach((f, i) => {
+        const px = Number(f.cx || 0) * sx;
+        const py = Number(f.cy || 0) * sy;
+        if (i === 0) c.moveTo(px, py);
+        else c.lineTo(px, py);
+      });
+      c.stroke();
+      c.setLineDash([]);
+
+      // Past positions breadcrumb dots
+      for (let i = 0; i < fi; i++) {
+        const f = frames[i];
+        c.fillStyle = 'rgba(124, 226, 178, 0.55)';
+        c.beginPath();
+        c.arc(Number(f.cx || 0) * sx, Number(f.cy || 0) * sy, 1.8, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    }
+
+    // Composite the REAL background-subtracted Roman F146 asteroid pixels directly on top of the stars!
+    const cur = frames[fi];
+    const px = Number(cur.cx || 0) * sx;
+    const py = Number(cur.cy || 0) * sy;
+    const psz = Number(movie.patchSize || 13);
+    const patchBytes = decodeMoverB64(cur.patchB64);
+    if (patchBytes && patchBytes.length === psz * psz) {
+      const poff = document.createElement('canvas');
+      poff.width = psz;
+      poff.height = psz;
+      const pctx = poff.getContext('2d');
+      const pimg = pctx.createImageData(psz, psz);
+      for (let i = 0; i < patchBytes.length; i++) {
+        const v = patchBytes[i];
+        const n = v / 255;
+        const k = i * 4;
+        // Glowing warm gold-amber real asteroid pixels (transparent where background == 0)
+        pimg.data[k] = 255;
+        pimg.data[k + 1] = Math.round(165 + n * 85);
+        pimg.data[k + 2] = Math.round(65 + Math.pow(n, 2) * 165);
+        pimg.data[k + 3] = v < 18 ? 0 : Math.min(255, Math.round(n * 255));
+      }
+      pctx.putImageData(pimg, 0, 0);
+      // Draw the real asteroid pixels cleanly visible (~18x18 px on the 180x180 zoomed star map)
+      const drawSz = Math.max(15, Math.round(s * 0.11));
+      c.save();
+      c.globalCompositeOperation = 'screen';
+      c.imageSmoothingEnabled = false;
+      c.drawImage(poff, px - drawSz * 0.5, py - drawSz * 0.5, drawSz, drawSz);
+      c.restore();
+    }
+
+    // Crisp target reticle around the moving asteroid
+    c.save();
+    c.strokeStyle = 'rgba(255, 206, 112, 0.92)';
+    c.lineWidth = 1.4;
+    c.beginPath();
+    c.arc(px, py, 10.5, 0, Math.PI * 2);
+    c.stroke();
+    c.restore();
+  }
+
+  function paintMoverZoomPatch(c, s, movie, frameIdx) {
+    if (!c || !movie) return;
+    c.clearRect(0, 0, s, s);
+    c.fillStyle = '#070a12';
+    c.fillRect(0, 0, s, s);
+    const frames = Array.isArray(movie.frames) ? movie.frames : [];
+    if (frames.length === 0) return;
+    const fi = Math.max(0, Math.min(frames.length - 1, frameIdx));
+    const cur = frames[fi];
+    const psz = Number(movie.patchSize || 13);
+    const patchBytes = decodeMoverB64(cur.patchB64);
+    if (patchBytes && patchBytes.length === psz * psz) {
+      const poff = document.createElement('canvas');
+      poff.width = psz;
+      poff.height = psz;
+      const pctx = poff.getContext('2d');
+      const pimg = pctx.createImageData(psz, psz);
+      for (let i = 0; i < patchBytes.length; i++) {
+        const n = patchBytes[i] / 255;
+        const k = i * 4;
+        pimg.data[k] = Math.round(7 + n * 248);
+        pimg.data[k + 1] = Math.round(10 + Math.pow(n, 1.05) * 212);
+        pimg.data[k + 2] = Math.round(18 + Math.pow(n, 1.6) * 160);
+        pimg.data[k + 3] = 255;
+      }
+      pctx.putImageData(pimg, 0, 0);
+      c.imageSmoothingEnabled = false;
+      c.drawImage(poff, 0, 0, s, s);
+    }
+    if (s >= 100) {
+      const cell = s / psz;
+      c.strokeStyle = 'rgba(255,255,255,0.06)';
+      c.lineWidth = 1;
+      for (let g = 1; g < psz; g++) {
+        c.beginPath(); c.moveTo(g * cell, 0); c.lineTo(g * cell, s); c.stroke();
+        c.beginPath(); c.moveTo(0, g * cell); c.lineTo(s, g * cell); c.stroke();
+      }
+      c.strokeStyle = 'rgba(255, 206, 112, 0.85)';
+      c.lineWidth = 1.5;
+      c.beginPath();
+      c.arc(s * 0.5, s * 0.5, cell * 2.4, 0, Math.PI * 2);
+      c.stroke();
     }
   }
 
@@ -1541,15 +1729,40 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   function renderDetailFrame(item, visitIdx, clockHoursOverride = null) {
     const isMover = item?.kind === 'mover' || item?.discoveryGroup === 'solar_system_mover' || item?.detectionTier === 'solar_system_mover';
     if (isMover) {
-      const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, []);
-      paintDetailPixelGrid(detailStarCtx, 180, null, baseInfo, 'raw', false);
-      if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'MOVER · NO FIXED STAMP';
-      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
-      if (detailClockEl) detailClockEl.textContent = `${item.epochCount || (item.trackPoints || []).length} detections`;
-      detailLoopEpochEl.textContent = item.signalBadge || `${Number(item.speedArcsecHr || 0).toFixed(1)}"/hr`;
-      detailLoopFluxEl.textContent = `Median SNR: ${item.algoMetrics?.medianSnr ?? '—'}`;
-      detailLoopShiftEl.textContent = `Linear RMS: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
-      if (detailCadenceSvg) detailCadenceSvg.innerHTML = '';
+      const movie = item?.moverMovie && Array.isArray(item.moverMovie.frames) && item.moverMovie.frames.length >= 2
+        ? item.moverMovie
+        : null;
+      if (movie) {
+        const fi = Math.max(0, Math.min(movie.frames.length - 1, visitIdx || 0));
+        const mf = movie.frames[fi];
+        const clockH = clockHoursOverride !== null ? clockHoursOverride : Number(mf.hours || 0);
+        paintMoverSkyMapAndPatch(detailStarCtx, 180, movie, fi);
+        const fovArcsec = Math.round(Number(movie.boxPx || 0) * 0.11);
+        if (detailRawCaptionEl) {
+          detailRawCaptionEl.textContent = `STAR MAP (${fovArcsec}″) + MOVING ASTEROID`;
+        }
+        if (detailDiffCtx) {
+          paintMoverZoomPatch(detailDiffCtx, 180, movie, fi);
+        }
+        if (detailClockEl) detailClockEl.textContent = `T + ${clockH.toFixed(2)}h · Frame ${fi + 1}/${movie.frames.length}`;
+        detailLoopEpochEl.textContent = `${item.signalBadge || `${Number(item.speedArcsecHr || 0).toFixed(1)}"/hr`} · ${mf.obsId ? mf.obsId.slice(-11) : ''}`;
+        detailLoopFluxEl.textContent = `Frame SNR: ${Number(mf.snr || 0).toFixed(1)} (med ${item.algoMetrics?.medianSnr ?? '—'})`;
+        detailLoopShiftEl.textContent = `Linear RMS: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+        renderCadenceRuler(item, fi, clockH);
+        for (const sc of t.detailStripCanvases || []) {
+          sc.cell.classList.toggle('active', sc.idx === fi);
+        }
+      } else {
+        const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, []);
+        paintDetailPixelGrid(detailStarCtx, 180, null, baseInfo, 'raw', false);
+        if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'MOVER · NO FIXED STAMP';
+        if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
+        if (detailClockEl) detailClockEl.textContent = `${item.epochCount || (item.trackPoints || []).length} detections`;
+        detailLoopEpochEl.textContent = item.signalBadge || `${Number(item.speedArcsecHr || 0).toFixed(1)}"/hr`;
+        detailLoopFluxEl.textContent = `Median SNR: ${item.algoMetrics?.medianSnr ?? '—'}`;
+        detailLoopShiftEl.textContent = `Linear RMS: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+        if (detailCadenceSvg) detailCadenceSvg.innerHTML = '';
+      }
       if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = 'Moving Object Sky Trajectory (ICRS ΔRA vs ΔDec)';
       if (detailMainPlotLegendEl) detailMainPlotLegendEl.textContent = `${Number(item.speedArcsecHr || 0).toFixed(2)}"/hr · ${item.epochCount || 0} detections`;
       if (detailMainPlotStageEl) detailMainPlotStageEl.innerHTML = buildMoverTrajectorySvg(item);

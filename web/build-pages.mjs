@@ -380,7 +380,7 @@ function loadMoverTrackPoints(entry, sectorById) {
   return { trackPoints, primaryTrack, primaryReport };
 }
 
-function compactMoverDetail(track, movReport, entry, stitchedPoints = null) {
+function compactMoverDetail(track, movReport, entry, stitchedPoints = null, moverMovie = null) {
   const pts = Array.isArray(stitchedPoints) && stitchedPoints.length >= 2
     ? stitchedPoints
     : (Array.isArray(track.points) ? track.points : []).map((p, idx) => ({
@@ -444,6 +444,7 @@ function compactMoverDetail(track, movReport, entry, stitchedPoints = null) {
       moverDispArcsec: Math.round(dispArcsec * 10) / 10,
     },
     trackPoints,
+    moverMovie: moverMovie || null,
     lightCurve: [],
     comparisonCurves: [],
     stampSize: 9,
@@ -851,6 +852,8 @@ function main() {
     const regByStar = new Map((Array.isArray(regRaw?.entries) ? regRaw.entries : []).map((r) => [Number(r.starId), r]));
     const movReport = transientShardDir ? safeReadJson(path.join(transientShardDir, 'analysis', 'movers.json')) : null;
     const trackById = new Map((Array.isArray(movReport?.tracks) ? movReport.tracks : []).map((t) => [Number(t.trackId), t]));
+    const movMovies = transientShardDir ? safeReadJson(path.join(transientShardDir, 'analysis', 'mover_movies.json')) : null;
+    const movieByTrackId = new Map((Array.isArray(movMovies?.movies) ? movMovies.movies : []).map((m) => [Number(m.trackId), m]));
     const nsReport = transientShardDir ? safeReadJson(path.join(transientShardDir, 'analysis', 'new_sources.json')) : null;
     const transById = new Map((Array.isArray(nsReport?.transients) ? nsReport.transients : []).map((t) => [Number(t.transientId), t]));
 
@@ -859,7 +862,8 @@ function main() {
       let detail = null;
       if (entry.discoveryGroup === 'solar_system_mover') {
         const track = trackById.get(Number(entry.starId));
-        if (track) detail = compactMoverDetail(track, movReport, entry, entry.trackPoints || null);
+        const movie = movieByTrackId.get(Number(entry.starId)) || (movieByTrackId.size === 1 ? [...movieByTrackId.values()][0] : null);
+        if (track) detail = compactMoverDetail(track, movReport, entry, entry.trackPoints || null, movie);
       } else if (
         entry.discoveryGroup === 'explosion_transient' &&
         (entry.classification === 'new_source_transient' || entry.evidenceBadge === 'NEW_SOURCE_TRANSIENT')

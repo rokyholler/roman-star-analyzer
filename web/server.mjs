@@ -2283,6 +2283,7 @@ const server = http.createServer((req, res) => {
       const rawPoints = [];
       let primaryTrack = null;
       let primaryMov = null;
+      let primaryMovie = null;
 
       for (let si = 0; si < sectorsToCheck.length; si++) {
         const sid = sectorsToCheck[si];
@@ -2302,6 +2303,9 @@ const server = http.createServer((req, res) => {
           if (si === 0) {
             primaryTrack = tr;
             primaryMov = mov;
+            const mm = safeReadJson(path.join(dir, 'analysis', 'mover_movies.json'));
+            const mlist = Array.isArray(mm?.movies) ? mm.movies : [];
+            primaryMovie = mlist.find((m) => Number(m.trackId) === Number(tr.trackId)) || mlist[0] || null;
           }
           const det = mov?.detector || sid.split('_').pop()?.toUpperCase() || 'WFI';
           for (const p of Array.isArray(tr.points) ? tr.points : []) {
@@ -2344,11 +2348,11 @@ const server = http.createServer((req, res) => {
           detector: p.detector,
         };
       });
-      return { trackPoints, primaryTrack, primaryMov };
+      return { trackPoints, primaryTrack, primaryMov, primaryMovie };
     };
 
     if (isMover) {
-      const { trackPoints, primaryTrack: track, primaryMov: mov } = loadStitchedMoverPoints(entry, regions);
+      const { trackPoints, primaryTrack: track, primaryMov: mov, primaryMovie } = loadStitchedMoverPoints(entry, regions);
       if (track) {
         const detCount = trackPoints.length || Number(track.matchedFrames || entry.epochCount || 0);
         const speed = Number(entry.speedArcsecHr || track.speedArcsecPerHour || 0);
@@ -2393,6 +2397,7 @@ const server = http.createServer((req, res) => {
             moverDispArcsec: dispArcsec,
           },
           trackPoints,
+          moverMovie: primaryMovie || null,
           lightCurve: [],
           comparisonCurves: [],
           stampSize: 9,

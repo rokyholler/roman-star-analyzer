@@ -879,6 +879,452 @@ pub fn backfill_candidate_stamps_with_options(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoverMovieFrame {
+    pub obs_id: String,
+    pub hours: f64,
+    pub start_time: String,
+    pub cx: f32,
+    pub cy: f32,
+    pub snr: f32,
+    /// Base64-encoded `patch_size * patch_size` unsigned 8-bit background-subtracted real Roman
+    /// F146 asteroid pixel patch (native 0.11"/px resolution).
+    pub patch_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoverMovieEntry {
+    pub track_id: usize,
+    pub width: usize,
+    pub height: usize,
+    pub patch_size: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub box_px: f32,
+    pub arcsec_per_px: f32,
+    /// Base64-encoded `width * height` unsigned 8-bit real Roman F146 median-combined base star map.
+    pub base_sky_b64: String,
+    pub frames: Vec<MoverMovieFrame>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoverMoviesStore {
+    pub schema_version: u32,
+    pub movies: Vec<MoverMovieEntry>,
+}
+
+fn encode_base64_u8(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Extracts a real zoomed Roman F146 median base star map (`180x180`) plus cycling native-resolution
+/// (`13x13`, 0.11"/px) background-subtracted asteroid pixel patches for every moving-object track in
+/// `analysis/movers.json`, writing `analysis/mover_movies.json`.
+pub fn backfill_mover_movies(shard_dir: &Path) -> io::Result<usize> {
+    let ana_dir = shard_dir.join("analysis");
+    let mov_path = ana_dir.join("movers.json");
+    if !mov_path.exists() {
+        return Ok(0);
+    }
+    let mov_rep: crate::cutout::MovingObjectSearchReport =
+        serde_json::from_slice(&fs::read(&mov_path)?).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("movers.json parse error: {e}"),
+            )
+        })?;
+    if mov_rep.tracks.is_empty() {
+        return Ok(0);
+    }
+    let manifest: crate::archive::ArchiveManifest =
+        serde_json::from_slice(&fs::read(shard_dir.join("manifest.json"))?).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest.json parse error: {e}"),
+            )
+        })?;
+
+    const MAP_SZ: usize = 180;
+    const PATCH_SZ: usize = 13;
+    let half_p = (PATCH_SZ / 2) as isize;
+    let use_dumo = manifest.extraction_profile.use_dumo;
+
+    // Collect all needed epoch indices (every track detection epoch + 7 evenly spaced ref epochs)
+    let ep_by_obs: HashMap<&str, usize> = manifest
+        .epochs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.obs_id.as_str(), i))
+        .collect();
+    let acc_eps: Vec<usize> = manifest
+        .epochs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.alignment_accepted.then_some(i))
+        .collect();
+    let mut ref_ep_indices: Vec<usize> = Vec::new();
+    let n_ref = acc_eps.len().min(7);
+    for k in 0..n_ref {
+        let pos = if n_ref <= 1 {
+            0
+        } else {
+            k * (acc_eps.len() - 1) / (n_ref - 1)
+        };
+        ref_ep_indices.push(acc_eps[pos]);
+    }
+
+    let mut needed_eps: BTreeSet<usize> = ref_ep_indices.iter().copied().collect();
+    for tr in &mov_rep.tracks {
+        for pt in &tr.points {
+            if let Some(&ei) = ep_by_obs.get(pt.obs_id.as_str()) {
+                needed_eps.insert(ei);
+            }
+        }
+    }
+
+    // Precompute per-track bounding boxes in reference pixel coordinates
+    struct TrackGeom {
+        track_id: usize,
+        x0: f64,
+        y0: f64,
+        box_px: f64,
+        points: Vec<crate::cutout::MovingTrackPoint>,
+    }
+    let mut geoms: Vec<TrackGeom> = Vec::new();
+    for tr in &mov_rep.tracks {
+        if tr.points.len() < 2 {
+            continue;
+        }
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for pt in &tr.points {
+            xmin = xmin.min(pt.x);
+            xmax = xmax.max(pt.x);
+            ymin = ymin.min(pt.y);
+            ymax = ymax.max(pt.y);
+        }
+        let span = (xmax - xmin).max(ymax - ymin).max(96.0);
+        let pad = (span * 0.14).max(36.0);
+        let box_px = (span + 2.0 * pad).min(4088.0);
+        let cx = 0.5 * (xmin + xmax);
+        let cy = 0.5 * (ymin + ymax);
+        let x0 = (cx - 0.5 * box_px).clamp(0.0, (4088.0 - box_px).max(0.0));
+        let y0 = (cy - 0.5 * box_px).clamp(0.0, (4088.0 - box_px).max(0.0));
+        geoms.push(TrackGeom {
+            track_id: tr.track_id,
+            x0,
+            y0,
+            box_px,
+            points: tr.points.clone(),
+        });
+    }
+    if geoms.is_empty() {
+        return Ok(0);
+    }
+
+    let tmp_dir = shard_dir.join("_mover_movies_tmp");
+    fs::create_dir_all(&tmp_dir)?;
+
+    let sample_bilinear =
+        |clean: &[f32], valid: &[u8], w: usize, h: usize, xf: f64, yf: f64| -> f32 {
+            if !xf.is_finite() || !yf.is_finite() || xf < 0.0 || yf < 0.0 {
+                return 0.0;
+            }
+            let x0 = xf.floor() as usize;
+            let y0 = yf.floor() as usize;
+            if x0 + 1 >= w || y0 + 1 >= h {
+                return 0.0;
+            }
+            let fx = (xf - x0 as f64) as f32;
+            let fy = (yf - y0 as f64) as f32;
+            let i00 = y0 * w + x0;
+            let i10 = i00 + 1;
+            let i01 = i00 + w;
+            let i11 = i01 + 1;
+            if valid[i00] == 0 && valid[i10] == 0 && valid[i01] == 0 && valid[i11] == 0 {
+                return 0.0;
+            }
+            let v00 = if valid[i00] != 0 { clean[i00] } else { 0.0 };
+            let v10 = if valid[i10] != 0 { clean[i10] } else { 0.0 };
+            let v01 = if valid[i01] != 0 { clean[i01] } else { 0.0 };
+            let v11 = if valid[i11] != 0 { clean[i11] } else { 0.0 };
+            (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
+        };
+
+    // Per-track accumulators:
+    // - ref_maps[gi]: Vec<Vec<f32>> (each MAP_SZ*MAP_SZ)
+    // - det_raw_patches[gi][pi]: Vec<f32> (PATCH_SZ*PATCH_SZ at detection epoch)
+    // - ref_patches[gi][pi]: Vec<Vec<f32>> (PATCH_SZ*PATCH_SZ at ref epochs NOT equal to detection epoch!)
+    let mut ref_maps: Vec<Vec<Vec<f32>>> = vec![Vec::new(); geoms.len()];
+    let mut det_raw_patches: Vec<Vec<Option<Vec<f32>>>> =
+        geoms.iter().map(|g| vec![None; g.points.len()]).collect();
+    let mut ref_patches: Vec<Vec<Vec<Vec<f32>>>> = geoms
+        .iter()
+        .map(|g| vec![Vec::new(); g.points.len()])
+        .collect();
+
+    let needed_vec: Vec<usize> = needed_eps.into_iter().collect();
+    let ref_set: BTreeSet<usize> = ref_ep_indices.iter().copied().collect();
+
+    for chunk in needed_vec.chunks(6) {
+        #[allow(clippy::type_complexity)]
+        let mut batch_out: Vec<
+            io::Result<(
+                usize,
+                Vec<Option<Vec<f32>>>,
+                Vec<Vec<(usize, Vec<f32>, bool)>>,
+            )>,
+        > = Vec::with_capacity(chunk.len());
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for &ei in chunk {
+                let ep = &manifest.epochs[ei];
+                let is_ref = ref_set.contains(&ei);
+                let geoms_ref = &geoms;
+                let tmp_ref = &tmp_dir;
+                handles.push(scope.spawn(move || {
+                    let mut dl = materialize_source(&ep.source_uri, tmp_ref, ei)?;
+                    let img = load_science_image(&dl.local_path)?;
+                    dl.cleanup_now();
+                    let (clean, valid, _bg) = preprocess_l2_frame(&img, use_dumo);
+                    let w = img.width;
+                    let h = img.height;
+                    let aff = ep.affine;
+                    let map_pt = |xr: f64, yr: f64| -> (f64, f64) {
+                        (
+                            aff.a0 + aff.a1 * xr + aff.a2 * yr,
+                            aff.b0 + aff.b1 * xr + aff.b2 * yr,
+                        )
+                    };
+
+                    let mut maps_out = Vec::with_capacity(geoms_ref.len());
+                    let mut patches_out = Vec::with_capacity(geoms_ref.len());
+                    for g in geoms_ref {
+                        if is_ref {
+                            let mut m = vec![0.0f32; MAP_SZ * MAP_SZ];
+                            let step = g.box_px / MAP_SZ as f64;
+                            // 2x2 supersampled box average per output pixel so stars stay sharp!
+                            for oy in 0..MAP_SZ {
+                                for ox in 0..MAP_SZ {
+                                    let mut acc = 0.0f32;
+                                    let mut max_v = 0.0f32;
+                                    for sy in 0..2 {
+                                        for sx in 0..2 {
+                                            let xr =
+                                                g.x0 + (ox as f64 + 0.25 + 0.5 * sx as f64) * step;
+                                            let yr =
+                                                g.y0 + (oy as f64 + 0.25 + 0.5 * sy as f64) * step;
+                                            let (xf, yf) = map_pt(xr, yr);
+                                            let v = sample_bilinear(&clean, &valid, w, h, xf, yf);
+                                            acc += v;
+                                            if v > max_v {
+                                                max_v = v;
+                                            }
+                                        }
+                                    }
+                                    // Blend mean + peak so faint stars remain crisp when downsampled
+                                    m[oy * MAP_SZ + ox] = 0.5 * (acc * 0.25) + 0.5 * max_v;
+                                }
+                            }
+                            maps_out.push(Some(m));
+                        } else {
+                            maps_out.push(None);
+                        }
+
+                        let mut gp = Vec::new();
+                        for (pi, pt) in g.points.iter().enumerate() {
+                            let is_det = pt.obs_id == ep.obs_id;
+                            if is_det || is_ref {
+                                let mut patch = vec![0.0f32; PATCH_SZ * PATCH_SZ];
+                                for dy in -half_p..=half_p {
+                                    for dx in -half_p..=half_p {
+                                        let xr = pt.x + dx as f64;
+                                        let yr = pt.y + dy as f64;
+                                        let (xf, yf) = map_pt(xr, yr);
+                                        let v = sample_bilinear(&clean, &valid, w, h, xf, yf);
+                                        let idx = ((dy + half_p) as usize) * PATCH_SZ
+                                            + ((dx + half_p) as usize);
+                                        patch[idx] = v;
+                                    }
+                                }
+                                gp.push((pi, patch, is_det));
+                            }
+                        }
+                        patches_out.push(gp);
+                    }
+                    Ok((ei, maps_out, patches_out))
+                }));
+            }
+            for h in handles {
+                batch_out.push(
+                    h.join()
+                        .unwrap_or_else(|_| Err(io::Error::other("mover movie worker panicked"))),
+                );
+            }
+        });
+
+        for res in batch_out {
+            let (_ei, maps_out, patches_out) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+            };
+            for (gi, m_opt) in maps_out.into_iter().enumerate() {
+                if let Some(m) = m_opt {
+                    ref_maps[gi].push(m);
+                }
+            }
+            for (gi, gp) in patches_out.into_iter().enumerate() {
+                for (pi, patch, is_det) in gp {
+                    if is_det {
+                        det_raw_patches[gi][pi] = Some(patch);
+                    } else {
+                        ref_patches[gi][pi].push(patch);
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let mut movies = Vec::with_capacity(geoms.len());
+    for (gi, g) in geoms.iter().enumerate() {
+        // Build median base star map
+        let rmaps = &ref_maps[gi];
+        if rmaps.is_empty() {
+            continue;
+        }
+        let mut med_map = vec![0.0f32; MAP_SZ * MAP_SZ];
+        let mut col = Vec::with_capacity(rmaps.len());
+        for i in 0..(MAP_SZ * MAP_SZ) {
+            col.clear();
+            for m in rmaps {
+                col.push(m[i]);
+            }
+            col.sort_by(|a, b| a.total_cmp(b));
+            med_map[i] = col[col.len() / 2];
+        }
+        let mut sorted_sky = med_map.clone();
+        sorted_sky.sort_by(|a, b| a.total_cmp(b));
+        let p20 = sorted_sky[(sorted_sky.len() as f64 * 0.20) as usize];
+        let p995 =
+            sorted_sky[((sorted_sky.len() as f64 * 0.995) as usize).min(sorted_sky.len() - 1)];
+        let span_sky = (p995 - p20).max(1e-3);
+        let k_sky = 14.0f32;
+        let denom_sky = k_sky.asinh();
+        let base_u8: Vec<u8> = med_map
+            .iter()
+            .map(|&v| {
+                let n = ((v - p20).max(0.0) / span_sky * k_sky).asinh() / denom_sky;
+                (n.clamp(0.0, 1.0) * 255.0).round() as u8
+            })
+            .collect();
+
+        // Build background-subtracted cycling asteroid patches
+        let mut frames = Vec::with_capacity(g.points.len());
+        for (pi, pt) in g.points.iter().enumerate() {
+            let Some(raw_p) = det_raw_patches[gi][pi].as_ref() else {
+                continue;
+            };
+            let refs = &ref_patches[gi][pi];
+            let mut diff_p = vec![0.0f32; PATCH_SZ * PATCH_SZ];
+            let mut buf = Vec::with_capacity(refs.len());
+            let mut peak_pos = 0.0f32;
+            for i in 0..(PATCH_SZ * PATCH_SZ) {
+                let bg = if refs.is_empty() {
+                    0.0
+                } else {
+                    buf.clear();
+                    for rp in refs {
+                        buf.push(rp[i]);
+                    }
+                    buf.sort_by(|a, b| a.total_cmp(b));
+                    buf[buf.len() / 2]
+                };
+                let d = (raw_p[i] - bg).max(0.0);
+                diff_p[i] = d;
+                if d > peak_pos {
+                    peak_pos = d;
+                }
+            }
+            if peak_pos <= 1e-6 {
+                peak_pos = 1.0;
+            }
+            let k_ast = 8.0f32;
+            let denom_ast = k_ast.asinh();
+            let patch_u8: Vec<u8> = diff_p
+                .iter()
+                .map(|&v| {
+                    let n = ((v / peak_pos) * k_ast).asinh() / denom_ast;
+                    (n.clamp(0.0, 1.0) * 255.0).round() as u8
+                })
+                .collect();
+            let cx = ((pt.x - g.x0) / g.box_px * MAP_SZ as f64) as f32;
+            let cy = ((pt.y - g.y0) / g.box_px * MAP_SZ as f64) as f32;
+            frames.push(MoverMovieFrame {
+                obs_id: pt.obs_id.clone(),
+                hours: (pt.hours * 1000.0).round() / 1000.0,
+                start_time: pt.start_time.clone(),
+                cx: (cx * 10.0).round() / 10.0,
+                cy: (cy * 10.0).round() / 10.0,
+                snr: (pt.peak_snr as f32 * 10.0).round() / 10.0,
+                patch_b64: encode_base64_u8(&patch_u8),
+            });
+        }
+        movies.push(MoverMovieEntry {
+            track_id: g.track_id,
+            width: MAP_SZ,
+            height: MAP_SZ,
+            patch_size: PATCH_SZ,
+            x0: g.x0 as f32,
+            y0: g.y0 as f32,
+            box_px: g.box_px as f32,
+            arcsec_per_px: ((g.box_px / MAP_SZ as f64) * 0.11 * 1000.0).round() as f32 / 1000.0,
+            base_sky_b64: encode_base64_u8(&base_u8),
+            frames,
+        });
+    }
+
+    let store = MoverMoviesStore {
+        schema_version: 1,
+        movies,
+    };
+    let n_movies = store.movies.len();
+    fs::write(
+        ana_dir.join("mover_movies.json"),
+        serde_json::to_vec(&store).map_err(io::Error::other)?,
+    )?;
+    Ok(n_movies)
+}
+
 /// Minimum quiet stars required in a 1-mag bin to activate empirical excess-scatter calibration.
 pub const MIN_EMPIRICAL_NOISE_BIN_STARS: usize = 15;
 /// Upper safety cap on per-bin empirical systematic uncertainty floor (15%).

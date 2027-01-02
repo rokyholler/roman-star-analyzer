@@ -780,6 +780,14 @@ enum Commands {
         gzip: bool,
     },
 
+    /// Extract zoomed real Roman F146 base star maps + cycling native-resolution asteroid pixel
+    /// patches (`analysis/mover_movies.json`) for moving Solar System objects in `movers.json`
+    BackfillMoverMovies {
+        /// Path to a contribution shard or local archive directory
+        #[arg(long)]
+        archive: PathBuf,
+    },
+
     /// Extract a sub-pixel-aligned, native-resolution (`0.11"/px`) multi-timestamp cutout cube
     /// + optional multi-band Lupton IR RGB composite centered on a sky target (e.g. Sagittarius A*)
     ExtractTarget {
@@ -3213,6 +3221,18 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
+            );
+        }
+
+        Commands::BackfillMoverMovies { archive } => {
+            let n = roman_star_analyzer::timeseries::backfill_mover_movies(&archive)
+                .unwrap_or_else(|e| {
+                    eprintln!("backfill-mover-movies failed: {e}");
+                    std::process::exit(1);
+                });
+            println!(
+                "{}",
+                serde_json::json!({ "archive": archive.display().to_string(), "moviesWritten": n })
             );
         }
 
