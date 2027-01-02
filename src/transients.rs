@@ -1441,6 +1441,133 @@ pub fn extract_diff_transients_with_limit(
     .epoch
 }
 
+/// Flux-weighted centre of a straight, evenly lit trail through `(x0, y0)`, plus the pixels it
+/// covers, or `None` when the source is compact, blended, or anything other than a clean trail.
+fn measure_trail(
+    diff: &[f32],
+    sig_map: &[f32],
+    ok_map: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+) -> Option<(f64, f64, HashSet<usize>)> {
+    const MAX_PIXELS: usize = 600;
+    const MIN_LENGTH_PX: f64 = 6.0;
+    const MAX_CROSS_RMS_PX: f64 = 1.5;
+    const MIN_AXIS_RATIO: f64 = 2.0;
+
+    // 8-connected footprint above 3 sigma around the detection.
+    let mut seen = HashSet::from([y0 * w + x0]);
+    let mut pixels = vec![(x0, y0)];
+    let mut next = 0;
+    while next < pixels.len() {
+        let (x, y) = pixels[next];
+        next += 1;
+        for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                let i = ny * w + nx;
+                if ok_map[i] != 0 && diff[i] >= 3.0 * sig_map[i] && seen.insert(i) {
+                    pixels.push((nx, ny));
+                }
+            }
+        }
+        if pixels.len() > MAX_PIXELS {
+            return None; // bright-star halo or other large structure
+        }
+    }
+
+    let flux = |x: usize, y: usize| diff[y * w + x] as f64;
+    let (mut sum, mut mx, mut my) = (0.0, 0.0, 0.0);
+    for &(x, y) in &pixels {
+        let f = flux(x, y);
+        sum += f;
+        mx += f * x as f64;
+        my += f * y as f64;
+    }
+    if sum <= 0.0 {
+        return None;
+    }
+    mx /= sum;
+    my /= sum;
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for &(x, y) in &pixels {
+        let (f, dx, dy) = (flux(x, y) / sum, x as f64 - mx, y as f64 - my);
+        xx += f * dx * dx;
+        xy += f * dx * dy;
+        yy += f * dy * dy;
+    }
+    let mid = 0.5 * (xx + yy);
+    let half = (0.25 * (xx - yy).powi(2) + xy * xy).sqrt();
+    let (along, across) = ((mid + half).sqrt(), (mid - half).max(0.0).sqrt());
+    if across > MAX_CROSS_RMS_PX || along < MIN_AXIS_RATIO * across {
+        return None;
+    }
+
+    // A trail is evenly lit end to end; two neighbouring point sources leave a dark gap.
+    let (ux, uy) = {
+        let theta = 0.5 * (2.0 * xy).atan2(xx - yy);
+        (theta.cos(), theta.sin())
+    };
+    let pos = |x: usize, y: usize| (x as f64 - mx) * ux + (y as f64 - my) * uy;
+    let (lo, hi) = pixels
+        .iter()
+        .map(|&(x, y)| pos(x, y))
+        .fold((f64::MAX, f64::MIN), |(l, r), p| (l.min(p), r.max(p)));
+    if hi - lo < MIN_LENGTH_PX {
+        return None;
+    }
+    let mut profile = vec![0.0f64; ((hi - lo) / 2.0).ceil().max(1.0) as usize];
+    let bins = profile.len();
+    for &(x, y) in &pixels {
+        profile[(((pos(x, y) - lo) / 2.0) as usize).min(bins - 1)] += flux(x, y);
+    }
+    let brightest = profile.iter().copied().fold(0.0, f64::max);
+    let inner = &profile[1..bins - 1];
+    if inner.iter().any(|&b| b < 0.35 * brightest) {
+        return None;
+    }
+    Some((mx, my, seen))
+}
+
+/// Turns each trailed moving object into ONE detection at the middle of its trail.
+///
+/// In a long exposure an asteroid smears over many pixels (8 px for 11"/h in the 294 s frames of
+/// Program 1083). The 5x5 peak search then fires on several noise peaks along the same smear, so
+/// one object linked into several parallel tracks. Compact sources are left untouched.
+#[allow(clippy::too_many_arguments)]
+fn merge_trailed_detections(
+    dets: &mut Vec<Rctd1Detection>,
+    diff: &[f32],
+    sig_map: &[f32],
+    ok_map: &[u8],
+    w: usize,
+    h: usize,
+    affine: Affine2D,
+    wcs: Option<&AsdfWcs>,
+) {
+    let mut claimed: HashSet<usize> = HashSet::new();
+    dets.retain_mut(|d| {
+        let (x, y) = (d.x_ref.round() as usize, d.y_ref.round() as usize);
+        if claimed.contains(&(y * w + x)) {
+            return false; // another peak on a brighter detection's trail
+        }
+        if let Some((cx, cy, pixels)) = measure_trail(diff, sig_map, ok_map, w, h, x, y) {
+            claimed.extend(pixels);
+            d.x_ref = cx as f32;
+            d.y_ref = cy as f32;
+            if let (Some(k), true) = (wcs, d.flags & TRANSIENT_FLAG_HAS_WCS != 0) {
+                let (dx, dy) = affine.apply(cx, cy);
+                let (ra, dec) = k.pixel_to_sky(dx, dy);
+                if ra.is_finite() && dec.is_finite() {
+                    (d.ra_deg, d.dec_deg) = (ra, dec);
+                }
+            }
+        }
+        true
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_diff_transients_core(
     aligned: &[f32],
@@ -1697,6 +1824,7 @@ fn extract_diff_transients_core(
             .then_with(|| a.x_ref.total_cmp(&b.x_ref))
             .then_with(|| a.y_ref.total_cmp(&b.y_ref))
     });
+    merge_trailed_detections(&mut dets, &diff, &sig_map, &ok_map, w, h, affine, wcs);
     let total_detected = dets.len();
     if max_detections < dets.len() {
         dets.truncate(max_detections);
@@ -2421,7 +2549,10 @@ pub fn link_movers_from_archive(
         for &(fc, jc) in &matched {
             let d = &epochs_data[fc].detections[jc];
             if d.stamp_9x9.len() == 81 {
-                if stamp_is_column_or_spike_artifact(&d.stamp_9x9) {
+                let trail_px = fvx.hypot(fvy) * accepted[fc].exp_time_s.unwrap_or(0.0) / 3600.0;
+                if stamp_is_column_or_spike_artifact(&d.stamp_9x9)
+                    && !stamp_trails_along(&d.stamp_9x9, fvx, fvy, trail_px)
+                {
                     bad_stamps += 1;
                 } else {
                     clean_stamps += 1;
@@ -2788,6 +2919,31 @@ pub struct NewSourceSearchReport {
     pub filter: String,
     pub frames_scanned: usize,
     pub transients: Vec<NewSourceTransient>,
+}
+
+/// True when a stretched stamp is the smear this motion should leave: the exposure is long enough
+/// to trail the object (`trail_px >= 3`) and the stamp points within 20 degrees of its direction.
+fn stamp_trails_along(stamp: &[f32], vx: f64, vy: f64, trail_px: f64) -> bool {
+    if stamp.len() != 81 || !trail_px.is_finite() || trail_px < 3.0 {
+        return false;
+    }
+    let floor = 0.10 * stamp[40].max(0.0);
+    let (mut sum, mut xx, mut xy, mut yy) = (0.0f64, 0.0, 0.0, 0.0);
+    for (i, &v) in stamp.iter().enumerate() {
+        if v.is_finite() && v > floor {
+            let (dx, dy) = ((i % 9) as f64 - 4.0, (i / 9) as f64 - 4.0);
+            sum += v as f64;
+            xx += v as f64 * dx * dx;
+            xy += v as f64 * dx * dy;
+            yy += v as f64 * dy * dy;
+        }
+    }
+    if sum <= 0.0 {
+        return false;
+    }
+    let stamp_angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+    // Directions are axes, not arrows: compare modulo 180 degrees.
+    (stamp_angle - vy.atan2(vx)).cos().abs() >= 20f64.to_radians().cos()
 }
 
 /// Rejects 1-pixel detector-column / diffraction-spike artifacts in stationary `stamp_9x9`
