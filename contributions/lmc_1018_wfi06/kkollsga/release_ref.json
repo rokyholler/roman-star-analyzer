@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "roman-det-v11-data",
+  "assetName": "roman-v11-lmc29-part1-wfi01-09.tar",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-det-v11-data/roman-v11-lmc29-part1-wfi01-09.tar",
+  "assetSha256": "c12ec3e27db1d1cf4eb171527eab94a1abc9c7812b5fea0191ca60a889feb1f9",
+  "sectorId": "lmc_1018_wfi06",
+  "detectionVersion": "det-v11-sysrem-early-veto",
+  "fullHarvestOnRelease": true
+}

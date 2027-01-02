@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2027-01-02T17:30:00Z",
+  "trustTier": "cloud_v11_verified",
+  "contributor": "kkollsga",
+  "sectorId": "ngc6811_1043_v06_wfi03",
+  "profileDigest": "b39f8b8519ef22447e580a290fb16aca17eb5991228b3aeacbf1b1e6450ac84f",
+  "catalogDigest": "07d6d57bc6757c4d56994d5c8746611047f183a1285b1387aabd28bdae6b1b01",
+  "snapshotDigest": "016be0515a2320659218bf4993ff29b474aaf559623091526add892d15698801",
+  "epochsReplayed": 8,
+  "replayPassed": true,
+  "allExactPayloadMatch": true
+}

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "sectorId": "gbtds_f1_wfi06",
+  "verifiedAt": "2027-01-02T17:30:00Z",
+  "trustTier": "cloud_v11_verified",
   "contributor": "kkollsga",
-  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
-  "catalogDigest": "d9c556196db39745385b6f5ec730fd47db74bba879d62b0092318077f0fa32d5",
-  "snapshotDigest": "12151db95f5bc10aed2c16f175ba56ee2593a9fc37a6258d7a7ecb4785492347",
-  "trustTier": "ci_replay_verified",
-  "epochsReplayed": 1,
-  "allExactPayloadMatch": false,
+  "sectorId": "gbtds_f1_wfi06",
+  "profileDigest": "b39f8b8519ef22447e580a290fb16aca17eb5991228b3aeacbf1b1e6450ac84f",
+  "catalogDigest": "e35661fa5b5eed36398b8cdf28234840616cf49ba2b0f9ebf068492150abfbbf",
+  "snapshotDigest": "eb612c9152dfa810ea3ff643de649688d4064ccdf85f250bf308179f319b285b",
+  "epochsReplayed": 35,
   "replayPassed": true,
-  "verifiedAt": "2026-12-31T07:50:19Z"
+  "allExactPayloadMatch": true
 }

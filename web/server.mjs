@@ -17,6 +17,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
@@ -318,6 +319,22 @@ export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
       archives: [],
       archiveMeta: [],
     },
+    {
+      id: 'm13',
+      name: 'M13 Globular Cluster',
+      description: 'Deep 740-epoch Roman commissioning time series of the Hercules Globular Cluster (Program 1055).',
+      skyFocus: { u: 0.275, v: 0.205 },
+      archives: [],
+      archiveMeta: [],
+    },
+    {
+      id: 'ngc6811',
+      name: 'NGC 6811 Open Cluster',
+      description: 'Multi-visit Roman commissioning open cluster & cross-visit transient field (Program 1043).',
+      skyFocus: { u: 0.675, v: 0.25 },
+      archives: [],
+      archiveMeta: [],
+    },
   ];
   const byRegion = new Map(regionTemplates.map((r) => [r.id, r]));
 
@@ -339,17 +356,31 @@ export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
       const sectorId = (contrib?.sectorId && String(contrib.sectorId).trim()) || path.basename(dir);
       const regionId =
         (contrib?.regionId && byRegion.has(contrib.regionId) ? contrib.regionId : null) ||
-        (sectorId.toLowerCase().startsWith('lmc') ? 'lmc' : 'milky-way-heart');
+        (sectorId.toLowerCase().startsWith('lmc')
+          ? 'lmc'
+          : sectorId.toLowerCase().startsWith('m13')
+            ? 'm13'
+            : sectorId.toLowerCase().startsWith('ngc6811')
+              ? 'ngc6811'
+              : 'milky-way-heart');
       const tileGx = Number.isInteger(contrib?.tileGx)
         ? contrib.tileGx
         : regionId === 'lmc'
           ? 15
-          : 10;
+          : regionId === 'm13'
+            ? 5
+            : regionId === 'ngc6811'
+              ? 13
+              : 10;
       const tileGy = Number.isInteger(contrib?.tileGy)
         ? contrib.tileGy
         : regionId === 'lmc'
           ? 16
-          : 17;
+          : regionId === 'm13'
+            ? 4
+            : regionId === 'ngc6811'
+              ? 5
+              : 17;
       const verified = fs.existsSync(path.join(dir, 'verification.json'));
       const epochsCount = manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length;
       const score = epochsCount * 10 + (verified ? 5 : 0) + (isContribRoot ? 1 : 0);
@@ -1183,21 +1214,29 @@ function sendJson(res, status, data) {
 
 function safeReadJson(filePath) {
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (fs.existsSync(filePath)) return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (fs.existsSync(`${filePath}.gz`)) {
+      return JSON.parse(zlib.gunzipSync(fs.readFileSync(`${filePath}.gz`)).toString('utf8'));
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 const REGION_SURVEY_MANIFEST = {
-  'milky-way-heart': { sectors: 6 * 18, targetEpochsPerSector: 35 }, // Program 1054: 6 Bulge fields × 18 detectors × 35 Group-02 exposures
-  'lmc': { sectors: 18, targetEpochsPerSector: 579 },                // Program 1018: 18 detectors × 579 curated Nov 29–30 exposures (uncapped research target)
+  'milky-way-heart': { sectors: 6 * 18, targetEpochsPerSector: 35, totalEpochs: 3780 }, // Program 1054: 108 Bulge chips × 35
+  'lmc': { sectors: 36, targetEpochsPerSector: 432, totalEpochs: 15552 },               // Program 1018: 18×648 Nov 29 + 18×216 Nov 17
+  'm13': { sectors: 36, targetEpochsPerSector: 734, totalEpochs: 26424 },               // Program 1055: 18×728 v01 + 18×740 v02
+  'ngc6811': { sectors: 63, targetEpochsPerSector: 23, totalEpochs: 1476 },             // Program 1043: 63 non-rotated chips
 };
 const CANONICAL_SURVEY_SECTORS = Object.values(REGION_SURVEY_MANIFEST).reduce((a, r) => a + r.sectors, 0);
 const CANONICAL_AVAILABLE_EPOCHS_TOTAL = Object.values(REGION_SURVEY_MANIFEST).reduce(
-  (a, r) => a + r.sectors * r.targetEpochsPerSector,
+  (a, r) => a + r.totalEpochs,
   0
 );
+
+const regionArchiveStatsCache = new Map();
 
 function getRegionInfo(region) {
   const regSpec = REGION_SURVEY_MANIFEST[region.id] || { sectors: region.archives.length, targetEpochsPerSector: 35 };
@@ -1205,30 +1244,56 @@ function getRegionInfo(region) {
   const availableArchives = region.archives.filter((dir) =>
     fs.existsSync(path.join(dir, 'manifest.json'))
   );
+  const inv = readCurrentCommunityInventory();
+  const invPassCountBySector = new Map();
+  if (Array.isArray(inv?.discoveries)) {
+    for (const d of inv.discoveries) {
+      const sid = String(d.sectorId || '');
+      if (sid) invPassCountBySector.set(sid, (invPassCountBySector.get(sid) || 0) + 1);
+    }
+  }
   let totalStars = 0;
   let totalEpochs = 0;
   let cappedEpochs = 0;
   let existingSignals = 0;
   let startedRemainingPasses = 0;
   for (const dir of availableArchives) {
-    const manifest = safeReadJson(path.join(dir, 'manifest.json'));
-    if (manifest) {
-      totalStars += Number(manifest.masterStarsCount || manifest.catalogStarCount || manifest.starCount || 10000);
-      const ep = Array.isArray(manifest.epochs)
-        ? manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length
-        : Number(manifest.epochCount || 0);
-      totalEpochs += ep;
-      cappedEpochs += Math.min(ep, targetPerSector);
-      startedRemainingPasses += Math.ceil(Math.max(0, targetPerSector - ep) / 7);
+    const mPath = path.join(dir, 'manifest.json');
+    let mtimeMs = 0;
+    try { mtimeMs = fs.statSync(mPath).mtimeMs; } catch {}
+    let cached = regionArchiveStatsCache.get(dir);
+    if (!cached || cached.mtimeMs !== mtimeMs) {
+      const manifest = safeReadJson(mPath);
+      const stars = manifest
+        ? Number(manifest.masterStarsCount || manifest.catalogStarCount || manifest.starCount || 10000)
+        : 0;
+      const ep = manifest
+        ? (Array.isArray(manifest.epochs)
+            ? manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length
+            : Number(manifest.epochCount || 0))
+        : 0;
+      const secId = getArchiveSectorName(dir);
+      let sigs = 0;
+      if (isTrackedContributionDir(dir) && invPassCountBySector.has(secId)) {
+        sigs = invPassCountBySector.get(secId) || 0;
+      } else {
+        const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
+        if (Array.isArray(packets)) {
+          sigs = packets.filter((p) => !p.vettingStatus || p.vettingStatus === 'PASS').length;
+        }
+      }
+      cached = { mtimeMs, stars, ep, sigs };
+      regionArchiveStatsCache.set(dir, cached);
     }
-    const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
-    if (Array.isArray(packets)) {
-      existingSignals += packets.filter((p) => !p.vettingStatus || p.vettingStatus === 'PASS').length;
-    }
+    totalStars += cached.stars;
+    totalEpochs += cached.ep;
+    cappedEpochs += Math.min(cached.ep, targetPerSector);
+    startedRemainingPasses += Math.ceil(Math.max(0, targetPerSector - cached.ep) / 7);
+    existingSignals += cached.sigs;
   }
   const regionTotalSectors = regSpec.sectors;
   const openRegionSectors = Math.max(0, regionTotalSectors - availableArchives.length);
-  const availableEpochs = regionTotalSectors * targetPerSector;
+  const availableEpochs = regSpec.totalEpochs || regionTotalSectors * targetPerSector;
   const remainingEpochs = Math.max(0, availableEpochs - cappedEpochs);
   const remainingPasses7ep =
     startedRemainingPasses + openRegionSectors * Math.ceil(targetPerSector / 7);
@@ -2709,48 +2774,36 @@ const server = http.createServer((req, res) => {
       );
 
       if (matchingEntries.length > 0) {
-        const isRunnableEntry = (entry) => {
-          const dir = entry.dir;
-          const thin =
-            fs.existsSync(path.join(dir, 'blob_ref.json')) &&
-            !fs.existsSync(path.join(dir, 'catalog.rcc1'));
-          if (!thin) return fs.existsSync(path.join(dir, 'manifest.json'));
+        const validateThinShard = (dir) => {
+          const hasBlobRef = fs.existsSync(path.join(dir, 'blob_ref.json'));
+          const hasRelRef = fs.existsSync(path.join(dir, 'release_ref.json'));
+          const thin = (hasBlobRef || hasRelRef) && !fs.existsSync(path.join(dir, 'catalog.rcc1'));
+          if (!thin) return { thin: false, ok: fs.existsSync(path.join(dir, 'manifest.json')) };
           const man = safeReadJson(path.join(dir, 'manifest.json'));
           const ver = safeReadJson(path.join(dir, 'verification.json'));
-          const bref = safeReadJson(path.join(dir, 'blob_ref.json'));
-          return Boolean(
-            man &&
-              ver &&
-              bref &&
-              ver.replayPassed &&
-              ver.snapshotDigest &&
-              ver.snapshotDigest === man.snapshotDigest &&
-              bref.snapshotDigest === man.snapshotDigest &&
-              bref.catalogDigest === man.catalogDigest
-          );
+          if (!man || !ver || !ver.replayPassed || !ver.snapshotDigest || ver.snapshotDigest !== man.snapshotDigest) {
+            return { thin: true, ok: false };
+          }
+          if (hasBlobRef) {
+            const bref = safeReadJson(path.join(dir, 'blob_ref.json'));
+            return {
+              thin: true,
+              ok: Boolean(bref && bref.snapshotDigest === man.snapshotDigest && bref.catalogDigest === man.catalogDigest),
+            };
+          }
+          const rref = safeReadJson(path.join(dir, 'release_ref.json'));
+          return {
+            thin: true,
+            ok: Boolean(rref && ver.catalogDigest && ver.catalogDigest === man.catalogDigest && rref.releaseTag),
+          };
         };
-        const selectedEntry = matchingEntries.find(isRunnableEntry) || matchingEntries[0];
+        const selectedEntry = matchingEntries.find((e) => validateThinShard(e.dir).ok) || matchingEntries[0];
         const archiveDir = selectedEntry.dir;
-        const isThinShard =
-          fs.existsSync(path.join(archiveDir, 'blob_ref.json')) &&
-          !fs.existsSync(path.join(archiveDir, 'catalog.rcc1'));
-        if (isThinShard) {
-          // Verified thin GitHub Release shard: validate manifest + receipt + blob_ref bindings locally
+        const thinCheck = validateThinShard(archiveDir);
+        if (thinCheck.thin) {
+          // Verified thin GitHub Release shard: validate manifest + receipt + release/blob bindings locally
           // without forcing a full binary hydration or failing on stripped `catalog.rcc1`.
-          const man = safeReadJson(path.join(archiveDir, 'manifest.json'));
-          const ver = safeReadJson(path.join(archiveDir, 'verification.json'));
-          const bref = safeReadJson(path.join(archiveDir, 'blob_ref.json'));
-          const bindingOk = Boolean(
-            man &&
-              ver &&
-              bref &&
-              ver.replayPassed &&
-              ver.snapshotDigest &&
-              ver.snapshotDigest === man.snapshotDigest &&
-              bref.snapshotDigest === man.snapshotDigest &&
-              bref.catalogDigest === man.catalogDigest
-          );
-          if (!bindingOk) {
+          if (!thinCheck.ok) {
             sendJson(res, 500, {
               error: 'Thin shard metadata/receipt digest binding check failed.',
               status: 'failed',
@@ -3632,6 +3685,16 @@ function resolveSectorShardDirs(
   return ordered;
 }
 
+function targetEpochsForSectorId(sectorId, regId) {
+  const sid = String(sectorId || '');
+  if (sid.startsWith('lmc_1018_nov17_')) return 216;
+  if (sid.startsWith('lmc_')) return 648;
+  if (sid.startsWith('m13_1055_v01_')) return 728;
+  if (sid.startsWith('m13_1055_v02_')) return 740;
+  if (sid.startsWith('ngc6811_')) return 18;
+  return REGION_SURVEY_MANIFEST[regId]?.targetEpochsPerSector || 35;
+}
+
 function getCommunityInventoryStatus(invOverride = null) {
   const inv = invOverride || readCurrentCommunityInventory();
   const sectors = Array.isArray(inv?.sectors) ? inv.sectors : [];
@@ -3653,8 +3716,8 @@ function getCommunityInventoryStatus(invOverride = null) {
     const ep = Number(s.epochsCount || 0);
     totalEpochs += ep;
     const regId = s.regionId || (String(s.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
-    const targetEp = Number(s.availableEpochs || REGION_SURVEY_MANIFEST[regId]?.targetEpochsPerSector || 35);
-    cappedEpochs += Math.min(ep, targetEp);
+    const targetEp = Number(s.availableEpochs || targetEpochsForSectorId(s.sectorId, regId));
+    cappedEpochs += ep;
     if (ep >= targetEp) completeSectors += 1;
     else if (ep > 0) partialSectors += 1;
     const rem = Math.max(0, targetEp - ep);
@@ -3701,7 +3764,7 @@ function getCommunityInventoryStatus(invOverride = null) {
   const incompleteSectors = sectors
     .map((s) => {
       const regId = s.regionId || (String(s.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
-      const targetEp = Number(s.availableEpochs || REGION_SURVEY_MANIFEST[regId]?.targetEpochsPerSector || 35);
+      const targetEp = Number(s.availableEpochs || targetEpochsForSectorId(s.sectorId, regId));
       return { sectorId: s.sectorId, epochsCount: Number(s.epochsCount || 0), targetEpochs: targetEp };
     })
     .filter((x) => x.epochsCount < x.targetEpochs);

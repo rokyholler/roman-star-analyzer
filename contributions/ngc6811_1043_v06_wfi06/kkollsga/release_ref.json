@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "roman-det-v11-data",
+  "assetName": "roman-v11-ngc6811-63chips-and-links.tar.gz",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-det-v11-data/roman-v11-ngc6811-63chips-and-links.tar.gz",
+  "assetSha256": "73a696a648fe40d2df6ae850c3787cbf3d27dc808f08a2b9a68cddf1c98f010f",
+  "sectorId": "ngc6811_1043_v06_wfi06",
+  "detectionVersion": "det-v11-sysrem-early-veto",
+  "fullHarvestOnRelease": true
+}

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "lmc_1018_wfi18",
+  "regionId": "lmc",
+  "tileGx": 15,
+  "tileGy": 16,
+  "contributor": "kkollsga",
+  "exportedDateUtc": "2027-01-02",
+  "profileVersion": "roman-l2-v5-mjy-rce3",
+  "profileDigest": "b39f8b8519ef22447e580a290fb16aca17eb5991228b3aeacbf1b1e6450ac84f",
+  "catalogDigest": "58371e23f86027c5ac0ada9bf478c0fd37299daff69f2ed8f84abf4f0aa1e120",
+  "snapshotDigest": "2793a17b8e42826d2b1561230aab1e2335842b8adb9892beca0af2dd454cde72",
+  "filter": "F146",
+  "detector": "WFI18",
+  "epochsCount": 648,
+  "masterStarsCount": 201957,
+  "timeSpanHours": 21.2057,
+  "claimsPlanetCandidate": false,
+  "totalBytes": 317125009
+}

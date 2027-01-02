@@ -1,6 +1,1 @@
-{
-  "detector": "WFI15",
-  "filter": "F146",
-  "framesScanned": 6,
-  "transients": []
-}
+{"detector":"WFI15","filter":"F146","framesScanned":34,"transients":[]}

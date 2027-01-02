@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "roman-det-v11-data",
+  "assetName": "roman-v11-lmc17-18chips.tar",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-det-v11-data/roman-v11-lmc17-18chips.tar",
+  "assetSha256": "8ec599fb78dcdb8ce4e6b849fc9b94e040111815ccb7fbd72ae1f6c49d35ded7",
+  "sectorId": "lmc_1018_nov17_wfi06",
+  "detectionVersion": "det-v11-sysrem-early-veto",
+  "fullHarvestOnRelease": true
+}

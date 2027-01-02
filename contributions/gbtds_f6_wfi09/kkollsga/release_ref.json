@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "roman-det-v11-data",
+  "assetName": "roman-v11-bulge-108chips.tar.gz",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-det-v11-data/roman-v11-bulge-108chips.tar.gz",
+  "assetSha256": "06ca20742fece4f82d38d362bd35c25e3e3140f667ee925999eab2f48a164dba",
+  "sectorId": "gbtds_f6_wfi09",
+  "detectionVersion": "det-v11-sysrem-early-veto",
+  "fullHarvestOnRelease": true
+}

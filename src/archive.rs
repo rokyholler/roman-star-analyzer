@@ -102,7 +102,7 @@ impl ApertureChoice {
 /// Current offline planet/variability detection & vetting version stamped into inventories.
 /// Advancing this version triggers zero-redownload fleet reanalysis (`reanalyze-inventory`)
 /// across all verified `RCE3` shards without touching NASA STScI S3!
-pub const DETECTION_ALGORITHM_VERSION: &str = "det-v10-empirical-noise-vetting";
+pub const DETECTION_ALGORITHM_VERSION: &str = "det-v11-sysrem-early-veto";
 
 /// Legacy canonical extraction profile version (all 147 historical V2/V3 shards).
 pub const PROFILE_VERSION_V4: &str = "roman-l2-v4-mjy-rce3";

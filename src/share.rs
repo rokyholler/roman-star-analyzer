@@ -2389,11 +2389,75 @@ pub fn reanalyze_inventory_shards(
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreservedFirstDetector {
+    ra_deg: f64,
+    dec_deg: f64,
+    contributor: String,
+    #[serde(default)]
+    kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreservedSectorAck {
+    #[serde(default)]
+    pioneer: Option<String>,
+    #[serde(default)]
+    pioneer_verified_at: Option<String>,
+    #[serde(default)]
+    contributions: Vec<SectorContributionRecord>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreservedAcknowledgments {
+    #[serde(default)]
+    sectors: BTreeMap<String, PreservedSectorAck>,
+    #[serde(default)]
+    first_detectors: BTreeMap<String, Vec<PreservedFirstDetector>>,
+}
+
+fn load_preserved_acknowledgments(out_path: &Path) -> PreservedAcknowledgments {
+    let ack_path = out_path.with_file_name("acknowledgments.json");
+    fs::read(&ack_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn load_proof_packets_from_analysis(analysis_dir: &Path) -> io::Result<Vec<ProofPacket>> {
+    let gz_path = analysis_dir.join("proof_packets.json.gz");
+    if gz_path.exists() {
+        let f = fs::File::open(&gz_path)?;
+        let dec = flate2::read::GzDecoder::new(f);
+        return serde_json::from_reader(dec).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Failed to parse {}: {e}", gz_path.display()),
+            )
+        });
+    }
+    let raw_path = analysis_dir.join("proof_packets.json");
+    let bytes = fs::read(&raw_path)?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Failed to parse {}: {e}", raw_path.display()),
+        )
+    })
+}
+
 fn region_meta_for_sector(
     sector_id: &str,
 ) -> (&'static str, &'static str, Option<u32>, Option<u32>) {
     if sector_id.starts_with("lmc") {
         ("lmc", "Large Magellanic Cloud", Some(15), Some(16))
+    } else if sector_id.starts_with("m13") {
+        ("m13", "M13 Globular Cluster", Some(5), Some(4))
+    } else if sector_id.starts_with("ngc6811") {
+        ("ngc6811", "NGC 6811 Open Cluster", Some(13), Some(5))
     } else {
         (
             "milky-way-heart",
@@ -2648,8 +2712,11 @@ fn build_community_inventory_inner(
     let canonical_profile = ExtractionProfile::default();
     let canonical_digest = canonical_profile.digest();
 
-    // Pre-pass: single-pass tamper-proof git history map for all tracked shards (<50 ms).
+    // Pre-pass: single-pass tamper-proof git history map for all tracked shards (<50 ms),
+    // plus optional immutable `acknowledgments.json` preserving first-come Pioneer & contributor
+    // credits when older shards are superseded and replaced by a newer full-survey release.
     let git_first_added_map = build_git_first_added_map(scan_dirs);
+    let preserved_ack = load_preserved_acknowledgments(out_path);
 
     let mut shards_by_sector: BTreeMap<String, Vec<VerifiedShard>> = BTreeMap::new();
     let mut all_contributors: BTreeSet<String> = BTreeSet::new();
@@ -2694,132 +2761,205 @@ fn build_community_inventory_inner(
             scratch_bytes_freed += cleanup_archive_scratch(&arc_dir).unwrap_or(0);
         }
         let is_thin = crate::blob::is_thin_shard(&arc_dir);
-        let work_dir = if is_thin {
-            match crate::blob::hydrate_shard_to_cache(&arc_dir, Path::new("out/blob_cache"), true) {
-                Ok(cached) => cached,
+        let is_release_backed = !is_thin
+            && !arc_dir.join("catalog.rcc1").exists()
+            && arc_dir.join("release_ref.json").exists();
+        let (work_dir, manifest, receipt, packets) = if is_release_backed {
+            let manifest: crate::archive::ArchiveManifest =
+                match fs::read(arc_dir.join("manifest.json")).and_then(|b| {
+                    serde_json::from_slice(&b).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Manifest parse error: {e}"),
+                        )
+                    })
+                }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        skipped_shards.push(SkippedShard {
+                            path: rel_display,
+                            reason: format!("Manifest error: {e}"),
+                        });
+                        continue;
+                    }
+                };
+            let expected_shard_digest =
+                ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
+            if manifest.profile_digest != expected_shard_digest
+                || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+            {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: format!(
+                        "Non-canonical profile_digest {} (expected {})",
+                        manifest.profile_digest, expected_shard_digest
+                    ),
+                });
+                continue;
+            }
+            let Some(receipt) = fs::read(arc_dir.join("verification.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
+                .filter(|r| {
+                    r.replay_passed
+                        && r.epochs_replayed > 0
+                        && r.profile_digest == manifest.profile_digest
+                        && !r.catalog_digest.is_empty()
+                        && r.catalog_digest == manifest.catalog_digest
+                        && !r.snapshot_digest.is_empty()
+                        && r.snapshot_digest == manifest.snapshot_digest
+                })
+            else {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: "Missing or stale snapshot-bound verification.json receipt".to_string(),
+                });
+                continue;
+            };
+            let packets = match load_proof_packets_from_analysis(&arc_dir.join("analysis")) {
+                Ok(pkts) => pkts,
                 Err(e) => {
                     skipped_shards.push(SkippedShard {
                         path: rel_display,
-                        reason: format!("Failed to hydrate GitHub Release blob: {e}"),
+                        reason: format!("Failed to load release-backed proof_packets: {e}"),
                     });
                     continue;
                 }
-            }
+            };
+            (arc_dir.clone(), manifest, receipt, packets)
         } else {
-            arc_dir.clone()
-        };
-        let arc = match RomanArchive::open_existing(&work_dir) {
-            Ok(a) => a,
-            Err(e) => {
-                skipped_shards.push(SkippedShard {
-                    path: rel_display,
-                    reason: format!("Failed to open archive: {e}"),
-                });
-                continue;
-            }
-        };
-        let val = match arc.validate() {
-            Ok(v) => v,
-            Err(e) => {
-                skipped_shards.push(SkippedShard {
-                    path: rel_display,
-                    reason: format!("Validation error: {e}"),
-                });
-                continue;
-            }
-        };
-        if !val.valid {
-            skipped_shards.push(SkippedShard {
-                path: rel_display,
-                reason: format!("Invalid archive: {}", val.errors.join("; ")),
-            });
-            continue;
-        }
-        let manifest = match arc.load_manifest() {
-            Ok(m) => m,
-            Err(e) => {
-                skipped_shards.push(SkippedShard {
-                    path: rel_display,
-                    reason: format!("Manifest error: {e}"),
-                });
-                continue;
-            }
-        };
-        let expected_shard_digest =
-            ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
-        if manifest.profile_digest != expected_shard_digest
-            || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
-        {
-            skipped_shards.push(SkippedShard {
-                path: rel_display,
-                reason: format!(
-                    "Non-canonical profile_digest {} (expected {})",
-                    manifest.profile_digest, expected_shard_digest
-                ),
-            });
-            continue;
-        }
-        // ZERO-TRUST INVENTORY GATE: Only include archives carrying a valid snapshot-bound
-        // `verification.json` receipt produced by live STScI S3 replay! Unverified exports
-        // are NEVER published as verified!
-        let Some(receipt) = fs::read(arc_dir.join("verification.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
-            .filter(|r| {
-                r.replay_passed
-                    && r.epochs_replayed > 0
-                    && r.profile_digest == manifest.profile_digest
-                    && !r.catalog_digest.is_empty()
-                    && r.catalog_digest == manifest.catalog_digest
-                    && !r.snapshot_digest.is_empty()
-                    && r.snapshot_digest == manifest.snapshot_digest
-            })
-        else {
-            skipped_shards.push(SkippedShard {
-                path: rel_display,
-                reason: "Missing or stale snapshot-bound verification.json receipt".to_string(),
-            });
-            continue;
-        };
-
-        // Independently regenerate Proof Packets ONCE via offline `reanalyze_archive` instead of
-        // blindly trusting contributor-submitted `proof_packets.json`!
-        let re_cfg = ReanalyzeConfig {
-            aperture: ApertureChoice::R25,
-            ..Default::default()
-        };
-        let packets = match reanalyze_archive(&arc, &re_cfg) {
-            Ok((_sum, pkts)) => {
-                shards_reanalyzed += 1;
-                if is_thin {
-                    // Persist refreshed analysis summaries back into the thin shard in Git,
-                    // and remove stale transient reports if the channel is no longer present!
-                    let dst_ana = arc_dir.join("analysis");
-                    let _ = fs::create_dir_all(&dst_ana);
-                    for f in [
-                        "proof_packets.json",
-                        "movers.json",
-                        "movers.ades.psv",
-                        "new_sources.json",
-                    ] {
-                        let src_f = work_dir.join("analysis").join(f);
-                        let dst_f = dst_ana.join(f);
-                        if let Ok(bytes) = fs::read(&src_f) {
-                            let _ = fs::write(&dst_f, bytes);
-                        } else if f != "proof_packets.json" && dst_f.exists() {
-                            let _ = fs::remove_file(&dst_f);
-                        }
+            let work_dir = if is_thin {
+                match crate::blob::hydrate_shard_to_cache(
+                    &arc_dir,
+                    Path::new("out/blob_cache"),
+                    true,
+                ) {
+                    Ok(cached) => cached,
+                    Err(e) => {
+                        skipped_shards.push(SkippedShard {
+                            path: rel_display,
+                            reason: format!("Failed to hydrate GitHub Release blob: {e}"),
+                        });
+                        continue;
                     }
                 }
-                pkts
-            }
-            Err(e) => {
+            } else {
+                arc_dir.clone()
+            };
+            let arc = match RomanArchive::open_existing(&work_dir) {
+                Ok(a) => a,
+                Err(e) => {
+                    skipped_shards.push(SkippedShard {
+                        path: rel_display,
+                        reason: format!("Failed to open archive: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let val = match arc.validate() {
+                Ok(v) => v,
+                Err(e) => {
+                    skipped_shards.push(SkippedShard {
+                        path: rel_display,
+                        reason: format!("Validation error: {e}"),
+                    });
+                    continue;
+                }
+            };
+            if !val.valid {
                 skipped_shards.push(SkippedShard {
                     path: rel_display,
-                    reason: format!("Offline reanalysis failed: {e}"),
+                    reason: format!("Invalid archive: {}", val.errors.join("; ")),
                 });
                 continue;
             }
+            let manifest = match arc.load_manifest() {
+                Ok(m) => m,
+                Err(e) => {
+                    skipped_shards.push(SkippedShard {
+                        path: rel_display,
+                        reason: format!("Manifest error: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let expected_shard_digest =
+                ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
+            if manifest.profile_digest != expected_shard_digest
+                || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+            {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: format!(
+                        "Non-canonical profile_digest {} (expected {})",
+                        manifest.profile_digest, expected_shard_digest
+                    ),
+                });
+                continue;
+            }
+            // ZERO-TRUST INVENTORY GATE: Only include archives carrying a valid snapshot-bound
+            // `verification.json` receipt produced by live STScI S3 replay! Unverified exports
+            // are NEVER published as verified!
+            let Some(receipt) = fs::read(arc_dir.join("verification.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
+                .filter(|r| {
+                    r.replay_passed
+                        && r.epochs_replayed > 0
+                        && r.profile_digest == manifest.profile_digest
+                        && !r.catalog_digest.is_empty()
+                        && r.catalog_digest == manifest.catalog_digest
+                        && !r.snapshot_digest.is_empty()
+                        && r.snapshot_digest == manifest.snapshot_digest
+                })
+            else {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: "Missing or stale snapshot-bound verification.json receipt".to_string(),
+                });
+                continue;
+            };
+
+            // Independently regenerate Proof Packets ONCE via offline `reanalyze_archive` instead of
+            // blindly trusting contributor-submitted `proof_packets.json`!
+            let re_cfg = ReanalyzeConfig {
+                aperture: ApertureChoice::R25,
+                ..Default::default()
+            };
+            let packets = match reanalyze_archive(&arc, &re_cfg) {
+                Ok((_sum, pkts)) => {
+                    shards_reanalyzed += 1;
+                    if is_thin {
+                        // Persist refreshed analysis summaries back into the thin shard in Git,
+                        // and remove stale transient reports if the channel is no longer present!
+                        let dst_ana = arc_dir.join("analysis");
+                        let _ = fs::create_dir_all(&dst_ana);
+                        for f in [
+                            "proof_packets.json",
+                            "movers.json",
+                            "movers.ades.psv",
+                            "new_sources.json",
+                        ] {
+                            let src_f = work_dir.join("analysis").join(f);
+                            let dst_f = dst_ana.join(f);
+                            if let Ok(bytes) = fs::read(&src_f) {
+                                let _ = fs::write(&dst_f, bytes);
+                            } else if f != "proof_packets.json" && dst_f.exists() {
+                                let _ = fs::remove_file(&dst_f);
+                            }
+                        }
+                    }
+                    pkts
+                }
+                Err(e) => {
+                    skipped_shards.push(SkippedShard {
+                        path: rel_display,
+                        reason: format!("Offline reanalysis failed: {e}"),
+                    });
+                    continue;
+                }
+            };
+            (work_dir, manifest, receipt, packets)
         };
 
         let contrib_meta: Option<ContributionMetadata> =
@@ -2841,10 +2981,11 @@ fn build_community_inventory_inner(
             .as_ref()
             .map(|c| c.region_id.clone())
             .unwrap_or_else(|| def_reg.to_string());
-        let region_name = if region_id == "lmc" {
-            "Large Magellanic Cloud"
-        } else {
-            def_reg_name
+        let region_name = match region_id.as_str() {
+            "lmc" => "Large Magellanic Cloud",
+            "m13" => "M13 Globular Cluster",
+            "ngc6811" => "NGC 6811 Open Cluster",
+            _ => def_reg_name,
         }
         .to_string();
         let tile_gx = contrib_meta.as_ref().and_then(|c| c.tile_gx).or(def_gx);
@@ -2940,14 +3081,41 @@ fn build_community_inventory_inner(
             continue;
         }
         // Chronological Pioneer order: earliest `first_verified_at`, tie-break `exported_date_utc`,
-        // then lexicographical handle.
+        // then lexicographical handle. Preserve immutable historical Pioneer & contributor credits
+        // from `acknowledgments.json` even when older superseded shards were replaced!
         shards.sort_by(compare_pioneer_order);
-        let pioneer = shards[0].contributor.clone();
-        let pioneer_verified_at = shards[0].first_verified_at.clone();
+        let sector_ack = preserved_ack.sectors.get(&sector_id);
+        let mut pioneer = shards[0].contributor.clone();
+        let mut pioneer_verified_at = shards[0].first_verified_at.clone();
+        if let Some(ack) = sector_ack {
+            if let Some(ack_pioneer) = ack.pioneer.as_deref().filter(|s| !s.is_empty()) {
+                let ack_ts = ack.pioneer_verified_at.as_deref().unwrap_or("");
+                if ack_ts.is_empty()
+                    || compare_iso_utc(ack_ts, &pioneer_verified_at) != std::cmp::Ordering::Greater
+                {
+                    pioneer = ack_pioneer.to_string();
+                    if !ack_ts.is_empty() {
+                        pioneer_verified_at = ack_ts.to_string();
+                    }
+                }
+            }
+        }
 
         // Ordered unique list of ALL verified contributors on this sector (pioneer ALWAYS first,
-        // NEVER pruned when a deeper or uncapped shard lands!).
+        // NEVER pruned when a deeper or uncapped shard replaces older data!).
         let mut contributors: Vec<String> = Vec::new();
+        contributors.push(pioneer.clone());
+        all_contributors.insert(pioneer.clone());
+        if let Some(ack) = sector_ack {
+            for rec in &ack.contributions {
+                if !rec.contributor.is_empty() {
+                    all_contributors.insert(rec.contributor.clone());
+                    if !contributors.contains(&rec.contributor) {
+                        contributors.push(rec.contributor.clone());
+                    }
+                }
+            }
+        }
         for s in &shards {
             if !contributors.contains(&s.contributor) {
                 contributors.push(s.contributor.clone());
@@ -2987,17 +3155,39 @@ fn build_community_inventory_inner(
             stellar_winner.trust_tier.clone()
         };
 
-        // Per-contributor verified shard records (deduplicated per handle in chronological order).
+        // Per-contributor verified shard records (deduplicated per handle in chronological order,
+        // preserving immutable historical community contributions alongside active shards!).
         let mut contributions: Vec<SectorContributionRecord> =
             Vec::with_capacity(contributors.len());
         for handle in &contributors {
             let matching: Vec<&VerifiedShard> =
                 shards.iter().filter(|s| &s.contributor == handle).collect();
+            let ack_rec =
+                sector_ack.and_then(|a| a.contributions.iter().find(|r| &r.contributor == handle));
+            if matching.is_empty() {
+                if let Some(rec) = ack_rec {
+                    let mut preserved = rec.clone();
+                    preserved.is_pioneer = handle == &pioneer;
+                    preserved.is_active_stellar = false;
+                    preserved.is_active_transient = false;
+                    contributions.push(preserved);
+                }
+                continue;
+            }
             let earliest_first = matching
                 .iter()
                 .min_by(|a, b| compare_pioneer_order(a, b))
                 .map(|s| s.first_verified_at.clone())
                 .unwrap_or_default();
+            let earliest_first = match ack_rec.map(|r| r.first_verified_at.as_str()) {
+                Some(ack_ts)
+                    if !ack_ts.is_empty()
+                        && compare_iso_utc(ack_ts, &earliest_first) == std::cmp::Ordering::Less =>
+                {
+                    ack_ts.to_string()
+                }
+                _ => earliest_first,
+            };
             let best = matching
                 .iter()
                 .copied()
@@ -3214,26 +3404,45 @@ fn build_community_inventory_inner(
 
             // First-detector attribution: check strictly earlier verified shards in chronological
             // order for a matching vetted discovery (same catalog_digest & star_id, OR sky-coord
-            // match <= 0.5").
-            let first_detector = earlier_stellar_shards.iter().find_map(|(es, epkts)| {
-                let same_cat = !es.catalog_digest.is_empty()
-                    && es.catalog_digest == stellar_winner.catalog_digest;
-                let matched = epkts.iter().any(|ep| {
-                    if same_cat && ep.star_id == p.star_id {
-                        return true;
+            // match <= 0.5"), then fall back to preserved historical first-detector acknowledgments
+            // (<= 2.0" sky match) when superseded shards have been replaced!
+            let first_detector = earlier_stellar_shards
+                .iter()
+                .find_map(|(es, epkts)| {
+                    let same_cat = !es.catalog_digest.is_empty()
+                        && es.catalog_digest == stellar_winner.catalog_digest;
+                    let matched = epkts.iter().any(|ep| {
+                        if same_cat && ep.star_id == p.star_id {
+                            return true;
+                        }
+                        if let (Some(ra1), Some(dec1), Some(ra2), Some(dec2)) =
+                            (p.ra_deg, p.dec_deg, ep.ra_deg, ep.dec_deg)
+                        {
+                            has_valid_sky_coords(ra1, dec1)
+                                && has_valid_sky_coords(ra2, dec2)
+                                && sky_sep_arcsec(ra1, dec1, ra2, dec2) <= 0.5
+                        } else {
+                            false
+                        }
+                    });
+                    matched.then(|| es.contributor.clone())
+                })
+                .or_else(|| {
+                    let (ra1, dec1) = (p.ra_deg?, p.dec_deg?);
+                    if !has_valid_sky_coords(ra1, dec1) {
+                        return None;
                     }
-                    if let (Some(ra1), Some(dec1), Some(ra2), Some(dec2)) =
-                        (p.ra_deg, p.dec_deg, ep.ra_deg, ep.dec_deg)
-                    {
-                        has_valid_sky_coords(ra1, dec1)
-                            && has_valid_sky_coords(ra2, dec2)
-                            && sky_sep_arcsec(ra1, dec1, ra2, dec2) <= 0.5
-                    } else {
-                        false
-                    }
+                    preserved_ack
+                        .first_detectors
+                        .get(&sector_id)?
+                        .iter()
+                        .find(|fd| {
+                            (fd.kind.is_empty() || fd.kind == "discovery")
+                                && has_valid_sky_coords(fd.ra_deg, fd.dec_deg)
+                                && sky_sep_arcsec(ra1, dec1, fd.ra_deg, fd.dec_deg) <= 2.0
+                        })
+                        .map(|fd| fd.contributor.clone())
                 });
-                matched.then(|| es.contributor.clone())
-            });
             let (disc_contributor, deepened_by) = match first_detector {
                 Some(earlier_handle) => {
                     let db = if earlier_handle != stellar_winner.contributor {
@@ -3361,8 +3570,8 @@ fn build_community_inventory_inner(
                             if mover_conf == "VETOED" || mover_conf == "INSUFFICIENT" {
                                 continue;
                             }
-                            let first_mover_detector =
-                                mover_midpoint_sky(&tr).and_then(|(mra, mdec)| {
+                            let first_mover_detector = mover_midpoint_sky(&tr)
+                                .and_then(|(mra, mdec)| {
                                     earlier_movers.iter().find_map(|(eh, mids)| {
                                         mids.iter()
                                             .any(|&(era, edec)| {
@@ -3370,6 +3579,28 @@ fn build_community_inventory_inner(
                                             })
                                             .then(|| (*eh).to_string())
                                     })
+                                })
+                                .or_else(|| {
+                                    preserved_ack
+                                        .first_detectors
+                                        .get(&sector_id)?
+                                        .iter()
+                                        .find(|fd| {
+                                            fd.kind == "mover"
+                                                && has_valid_sky_coords(fd.ra_deg, fd.dec_deg)
+                                                && ((has_valid_sky_coords(start_ra, start_dec)
+                                                    && sky_sep_arcsec(
+                                                        start_ra, start_dec, fd.ra_deg, fd.dec_deg,
+                                                    ) <= 5.0)
+                                                    || mover_midpoint_sky(&tr).is_some_and(
+                                                        |(mra, mdec)| {
+                                                            sky_sep_arcsec(
+                                                                mra, mdec, fd.ra_deg, fd.dec_deg,
+                                                            ) <= 30.0
+                                                        },
+                                                    ))
+                                        })
+                                        .map(|fd| fd.contributor.clone())
                                 });
                             let (mover_contributor, mover_deepened_by) = match first_mover_detector
                             {

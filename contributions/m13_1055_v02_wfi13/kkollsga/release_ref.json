@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "roman-det-v11-data",
+  "assetName": "roman-v11-m13-36chips.tar",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-det-v11-data/roman-v11-m13-36chips.tar",
+  "assetSha256": "5c08bb3f28606d4c63802f70309ac54c376b6d13deeba59d087351798f90ee2a",
+  "sectorId": "m13_1055_v02_wfi13",
+  "detectionVersion": "det-v11-sysrem-early-veto",
+  "fullHarvestOnRelease": true
+}

@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { createDiscoveryCatalogResolver } from './catalog-ids.mjs';
 
@@ -33,8 +34,11 @@ function parseArgs(argv) {
 
 function safeReadJson(p) {
   try {
-    if (!fs.existsSync(p)) return null;
-    return JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (fs.existsSync(`${p}.gz`)) {
+      return JSON.parse(zlib.gunzipSync(fs.readFileSync(`${p}.gz`)).toString('utf8'));
+    }
+    return null;
   } catch {
     return null;
   }
@@ -183,7 +187,8 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
   });
 
   const rawComps = Array.isArray(pkt.comparisonStars) ? pkt.comparisonStars : [];
-  const comparisonCurves = rawComps.slice(0, 6).map((c) => ({
+  const maxComps = (entry.discoveryGroup === 'planet_or_lens' || entry.discoveryGroup === 'stellar_flare' || entry.discoveryGroup === 'explosion_transient') ? 6 : 2;
+  const comparisonCurves = rawComps.slice(0, maxComps).map((c) => ({
     starId: c.starId,
     relFluxes: Array.isArray(c.relFluxes)
       ? c.relFluxes.map((v) => Math.round(Number(v ?? 1) * 10000) / 10000)
@@ -883,9 +888,17 @@ function main() {
   }
 
   // 5. Build unified config.json & discoveries.json matching /api/config and /api/discoveries
-  const totalSurveySectors = 126;
-  const targetForSector = (sectorId) => (String(sectorId || '').startsWith('lmc_') ? 579 : 35);
-  const totalAvailableEpochs = 108 * 35 + 18 * 579; // 14,202 curated STScI commissioning epochs
+  const totalSurveySectors = 243;
+  const targetForSector = (sectorId) => {
+    const sid = String(sectorId || '');
+    if (sid.startsWith('lmc_1018_nov17_')) return 216;
+    if (sid.startsWith('lmc_')) return 648;
+    if (sid.startsWith('m13_1055_v01_')) return 728;
+    if (sid.startsWith('m13_1055_v02_')) return 740;
+    if (sid.startsWith('ngc6811_')) return 18;
+    return 35;
+  };
+  const totalAvailableEpochs = 47232; // All 4 Roman commissioning programs (Bulge 3,780 + LMC 15,552 + M13 26,424 + NGC 6811 1,476)
   const completeSectors = sectors.filter((s) => Number(s.epochsCount || 0) >= targetForSector(s.sectorId)).length;
   const incompleteSectors = sectors
     .filter((s) => Number(s.epochsCount || 0) < targetForSector(s.sectorId))
@@ -896,6 +909,8 @@ function main() {
     }));
   const bulgeSectors = sectors.filter((s) => String(s.sectorId).startsWith('gbtds_'));
   const lmcSectors = sectors.filter((s) => String(s.sectorId).startsWith('lmc_'));
+  const m13Sectors = sectors.filter((s) => String(s.sectorId).startsWith('m13_'));
+  const ngcSectors = sectors.filter((s) => String(s.sectorId).startsWith('ngc6811_'));
 
   const highCount = discoveries.filter((d) => d.confidence === 'HIGH').length;
   const medCount = discoveries.filter((d) => d.confidence === 'MEDIUM').length;
@@ -1023,10 +1038,26 @@ function main() {
       {
         id: 'lmc',
         name: 'Large Magellanic Cloud',
-        description: 'Roman LMC F146 Survey (Program 1018)',
+        description: 'Roman LMC F146 Survey (Program 1018 · Nov 17 & Nov 29–30)',
         available: true,
         totalStars: lmcSectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
         skyFocus: { u: 15.5 / 20, v: 16.5 / 22 },
+      },
+      {
+        id: 'm13',
+        name: 'M13 Globular Cluster',
+        description: 'Roman M13 Deep Time-Series Survey (Program 1055)',
+        available: m13Sectors.length > 0,
+        totalStars: m13Sectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
+        skyFocus: { u: 5.5 / 20, v: 4.5 / 22 },
+      },
+      {
+        id: 'ngc6811',
+        name: 'NGC 6811 Open Cluster',
+        description: 'Roman NGC 6811 Multi-Visit Survey (Program 1043)',
+        available: ngcSectors.length > 0,
+        totalStars: ngcSectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
+        skyFocus: { u: 13.5 / 20, v: 5.5 / 22 },
       },
     ],
     planetSurveyedBox: { gxMin: 10, gxMax: 10, gyMin: 17, gyMax: 17 },
@@ -1045,7 +1076,7 @@ function main() {
         regionId: 'lmc',
         regionName: 'Large Magellanic Cloud',
         epochsCount: lmcSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
-        availableEpochs: 18 * 35,
+        availableEpochs: 18 * 648 + 18 * 216,
       },
     ],
     timings: { romanTileAvgSec: 0.72, singleEpochCheckAvgSec: 0.14, stsciExposureIngestAvgSec: 12.4 },
@@ -1055,7 +1086,7 @@ function main() {
     communityInventory: {
       available: true,
       updatedAt: inv.updatedAt || null,
-      detectionVersion: inv.detectionVersion || 'det-v10-empirical-noise-vetting',
+      detectionVersion: inv.detectionVersion || 'det-v11-sysrem-early-veto',
       totalSectors: sectors.length,
       startedSectors: sectors.length,
       totalSurveySectors,

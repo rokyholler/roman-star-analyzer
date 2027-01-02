@@ -3142,3 +3142,268 @@ fn issue32_pioneer_all_contributors_self_deepening_and_uncapped_upgrade_attribut
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn preserved_acknowledgments_and_release_backed_gz_shards_keep_pioneer_credits_and_fail_closed() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use roman_star_analyzer::archive::ExtractionProfile;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    let root = PathBuf::from(format!("/tmp/roman_ack_rel_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let contrib_root = root.join("contributions");
+    let shard = contrib_root.join("gbtds_f1_wfi05").join("kkollsga");
+    let ana = shard.join("analysis");
+    fs::create_dir_all(&ana).unwrap();
+
+    let prof = ExtractionProfile::default();
+    let prof_digest = prof.digest();
+    let cat_digest = "a".repeat(64);
+    let snap_digest = "b".repeat(64);
+
+    let manifest = serde_json::json!({
+        "schemaVersion": 3,
+        "extractorVersion": "roman-star-analyzer 0.3.0",
+        "detector": "WFI05",
+        "filter": "F146",
+        "raV1": 268.75,
+        "decV1": -28.65,
+        "pixelScaleArcsec": 0.11,
+        "pixelAreaSr": 2.84e-13,
+        "stampSize": 15,
+        "masterObsId": "ep_00",
+        "masterStarsCount": 200000,
+        "stampsArchived": false,
+        "extractionProfile": prof,
+        "profileDigest": prof_digest,
+        "catalogDigest": cat_digest,
+        "snapshotDigest": snap_digest,
+        "transientsArchived": true,
+        "rawBytesIngestedTotal": 35000,
+        "archiveBytesTotal": 1000,
+        "compressionRatio": 35.0,
+        "epochs": (0..35).map(|i| serde_json::json!({
+            "sourceUri": format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/ep_{i:02}.asdf"),
+            "obsId": format!("ep_{i:02}"),
+            "startTime": format!("2026-10-01T00:{:02}:00Z", i),
+            "hoursSinceStart": i as f64 * 0.15,
+            "rawBytes": 1000,
+            "inputSha256": format!("{:064x}", i + 1),
+            "epochFile": format!("epochs/ep_{i:02}.rce3"),
+            "payloadSha256": format!("{:064x}", i + 101),
+            "artifactSha256": format!("{:064x}", i + 201),
+            "transientFile": format!("epochs/ep_{i:02}.rctd1"),
+            "affine": roman_star_analyzer::timeseries::Affine2D::identity(),
+            "shiftX": 0.0, "shiftY": 0.0, "rotationArcsec": 0.0,
+            "alignRmsPx": 0.02, "matchedAlignStars": 100, "alignmentAccepted": true,
+            "globalSkyBg": 10.0, "zeropointR25Est": 1.0
+        })).collect::<Vec<_>>()
+    });
+    let _parsed: roman_star_analyzer::archive::ArchiveManifest =
+        serde_json::from_value(manifest.clone()).unwrap();
+    fs::write(
+        shard.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shard.join("contribution.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "sectorId": "gbtds_f1_wfi05",
+            "regionId": "milky-way-heart",
+            "tileGx": 10,
+            "tileGy": 17,
+            "contributor": "kkollsga",
+            "exportedDateUtc": "2027-01-02",
+            "profileVersion": prof.algorithm_version,
+            "profileDigest": prof_digest,
+            "catalogDigest": cat_digest,
+            "snapshotDigest": snap_digest,
+            "epochsCount": 35,
+            "masterStarsCount": 200000,
+            "timeSpanHours": 5.1,
+            "claimsPlanetCandidate": false,
+            "totalBytes": 1024
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shard.join("release_ref.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "releaseTag": "roman-det-v11-data",
+            "assetName": "roman-v11-bulge-108chips.tar.gz"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Minimal valid ProofPacket compressed as proof_packets.json.gz
+    let pkts = vec![roman_star_analyzer::timeseries::ProofPacket {
+        star_id: 42,
+        classification: "eclipsing_binary".to_string(),
+        discovery_group: Some(roman_star_analyzer::planet::DiscoveryGroup::EclipsingBinary),
+        evidence_badge: None,
+        confidence: Some("HIGH".to_string()),
+        confidence_reasons: Vec::new(),
+        confidence_policy_version: Some(1),
+        psf_evidence: Some(roman_star_analyzer::confidence::ChannelEvidence::Confirmed),
+        dia_evidence: Some(roman_star_analyzer::confidence::ChannelEvidence::Confirmed),
+        vetting_status: "PASS".to_string(),
+        aperture_used: "R25".to_string(),
+        catalog_digest: cat_digest.clone(),
+        snapshot_digest: snap_digest.clone(),
+        x_ref: 100.0,
+        y_ref: 200.0,
+        ra_deg: Some(268.75100),
+        dec_deg: Some(-28.65100),
+        ra_v1: Some(268.75),
+        dec_v1: Some(-28.65),
+        median_ab_mag: 18.5,
+        median_snr: 90.0,
+        amplitude_mag: 0.12,
+        var_chi2_red: 12.0,
+        von_neumann_eta: 0.45,
+        max_dip_sigma: 10.5,
+        max_spike_sigma: 1.0,
+        aperture_blend_ratio: 1.0,
+        fwhm_px: 1.8,
+        sharpness: 0.9,
+        roundness: 0.05,
+        is_extended: false,
+        centroid_rms_px: 0.03,
+        event_centroid_shift_px: 0.04,
+        ref_epoch: Some(0),
+        min_epoch: 5,
+        max_epoch: 10,
+        planet_analysis: roman_star_analyzer::planet::PlanetAnalysis::default(),
+        light_curve: (0..20)
+            .map(|i| roman_star_analyzer::timeseries::LightCurvePoint {
+                epoch_idx: i,
+                hours: i as f64 * 0.2,
+                flux: 1000.0,
+                flux_err: 5.0,
+                rel_flux: 1.0,
+                ab_mag: 18.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_clean: true,
+            })
+            .collect(),
+        comparison_stars: Vec::new(),
+        stamp_size: 15,
+        stamp_ref: Vec::new(),
+        stamp_min: Vec::new(),
+        stamp_max: Vec::new(),
+        stamp_diff: Vec::new(),
+        epoch_stamps: Vec::new(),
+    }];
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&serde_json::to_vec(&pkts).unwrap()).unwrap();
+    fs::write(ana.join("proof_packets.json.gz"), gz.finish().unwrap()).unwrap();
+
+    // Write acknowledgments.json crediting rokyholler as permanent Pioneer & first-detector!
+    let inv_dir = root.join("inventory");
+    fs::create_dir_all(&inv_dir).unwrap();
+    fs::write(
+        inv_dir.join("acknowledgments.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "sectors": {
+                "gbtds_f1_wfi05": {
+                    "sectorId": "gbtds_f1_wfi05",
+                    "pioneer": "rokyholler",
+                    "pioneerVerifiedAt": "2026-12-30T10:00:00Z",
+                    "contributions": [{
+                        "contributor": "rokyholler",
+                        "epochsCount": 35,
+                        "transientEpochsCount": 35,
+                        "masterStarsCount": 10000,
+                        "firstVerifiedAt": "2026-12-30T10:00:00Z",
+                        "verifiedAt": "2026-12-30T10:00:00Z",
+                        "trustTier": "ci_replay_verified",
+                        "isPioneer": true,
+                        "isActiveStellar": true,
+                        "isActiveTransient": true
+                    }]
+                }
+            },
+            "firstDetectors": {
+                "gbtds_f1_wfi05": [{
+                    "raDeg": 268.75105,
+                    "decDeg": -28.65102,
+                    "contributor": "rokyholler",
+                    "kind": "discovery"
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Without verification.json -> MUST fail closed (0 sectors published)!
+    let inv_unverified = build_community_inventory(
+        std::slice::from_ref(&contrib_root),
+        &inv_dir.join("community_inventory.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        inv_unverified.sectors.len(),
+        0,
+        "release-backed shard without verification.json must be rejected"
+    );
+
+    // 2. With valid snapshot-bound verification.json -> loads .json.gz AND preserves Pioneer!
+    fs::write(
+        shard.join("verification.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "verifiedAt": "2027-01-02T17:30:00Z",
+            "verifierVersion": "test",
+            "trustTier": "cloud_v11_verified",
+            "contributor": "kkollsga",
+            "sectorId": "gbtds_f1_wfi05",
+            "profileDigest": prof_digest,
+            "catalogDigest": cat_digest,
+            "snapshotDigest": snap_digest,
+            "epochsReplayed": 35,
+            "allExactPayloadMatch": true,
+            "replayPassed": true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let inv = build_community_inventory(
+        std::slice::from_ref(&contrib_root),
+        &inv_dir.join("community_inventory.json"),
+    )
+    .unwrap();
+    assert_eq!(inv.sectors.len(), 1);
+    let sec = &inv.sectors[0];
+    assert_eq!(sec.pioneer.as_deref(), Some("rokyholler"));
+    assert_eq!(sec.active_contributor.as_deref(), Some("kkollsga"));
+    assert_eq!(sec.contributors, vec!["rokyholler", "kkollsga"]);
+    assert_eq!(inv.discoveries.len(), 1);
+    assert_eq!(inv.discoveries[0].contributor, "rokyholler");
+    assert_eq!(inv.discoveries[0].deepened_by.as_deref(), Some("kkollsga"));
+    assert_eq!(
+        inv.discoveries[0].sector_pioneer.as_deref(),
+        Some("rokyholler")
+    );
+    let stats: BTreeMap<&str, _> = inv
+        .contributor_stats
+        .iter()
+        .map(|c| (c.handle.as_str(), c))
+        .collect();
+    assert_eq!(stats["rokyholler"].pioneer_sectors, 1);
+    assert_eq!(stats["rokyholler"].verified_sectors, 1);
+    assert_eq!(stats["rokyholler"].verified_epochs, 35);
+    assert_eq!(stats["kkollsga"].active_sectors, 1);
+
+    let _ = fs::remove_dir_all(&root);
+}

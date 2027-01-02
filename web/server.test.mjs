@@ -203,7 +203,7 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.equal(cfgTiles.some((t) => t.gx === 8 && t.gy === 15), false, 'Visual map must NOT mark (8,15) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 10 && t.gy === 17), true, 'Visual map must mark Bulge (10,17) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 15 && t.gy === 16), true, 'Visual map must mark LMC (15,16) surveyed');
-  assert.ok(cfg.communityInventory.totalAvailableEpochs === 14202, 'Community inventory must track full curated STScI target epochs (108x35 Bulge + 18x579 LMC = 14,202)');
+  assert.ok(cfg.communityInventory.totalAvailableEpochs === 47232, 'Community inventory must track all 4 Roman commissioning programs (47,232 curated exposures)');
   assert.equal(
     cfg.communityInventory.remainingEpochs,
     Math.max(0, cfg.communityInventory.totalAvailableEpochs - cfg.communityInventory.totalEpochs),
@@ -290,7 +290,8 @@ test('committed contributions/ proof packets match inventory/community_inventory
       inv.detectionVersion !== 'det-v7-zero-rescan-vetoes' &&
       inv.detectionVersion !== 'det-v8-three-tier-evidence' &&
       inv.detectionVersion !== 'det-v9-visit-baseline-eb-morphology' &&
-      inv.detectionVersion !== 'det-v10-empirical-noise-vetting';
+      inv.detectionVersion !== 'det-v10-empirical-noise-vetting' &&
+      inv.detectionVersion !== 'det-v11-sysrem-early-veto';
     const legacyTwoPointIds = new Set();
     if (isLegacyDetV6) {
       for (const [relShard, invSec] of invSectorByPath.entries()) {
