@@ -2,6 +2,7 @@ pub mod archive;
 pub mod batch;
 pub mod blob;
 pub mod catalog;
+pub mod claims;
 pub mod cloud;
 pub mod confidence;
 pub mod config;

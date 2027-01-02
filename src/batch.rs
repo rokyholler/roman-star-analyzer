@@ -11,6 +11,7 @@
 //!   `contributions/<sector>/<handle>/` and runs offline zero-trust batch policy verification.
 
 use crate::archive::{ApertureChoice, RomanArchive, UNCAPPED_MAX_STARS};
+use crate::claims::InFlightSectors;
 use crate::share::{
     export_contribution_shard_with_options, is_valid_handle, verify_contribution_batch,
     BatchPolicy, CommunityInventory, ContributionBatchReport, DEFAULT_MIN_EPOCHS_PER_SECTOR,
@@ -1178,6 +1179,37 @@ pub fn plan_contributor_batch_with_repeat_options(
     allow_repeat: bool,
     preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
 ) -> io::Result<BatchPlan> {
+    plan_contributor_batch_excluding(
+        inventory_path,
+        out_plan_path,
+        work_dir,
+        count,
+        epochs_per_sector,
+        program_filter,
+        deepen,
+        max_priority,
+        allow_repeat,
+        &InFlightSectors::new(),
+        preloaded_keys,
+    )
+}
+
+/// Same as [`plan_contributor_batch_with_repeat_options`], but never schedules a sector listed in
+/// `in_flight` (already covered by someone's open pull request, see [`crate::claims`]).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_contributor_batch_excluding(
+    inventory_path: &Path,
+    out_plan_path: &Path,
+    work_dir: &Path,
+    count: usize,
+    epochs_per_sector: usize,
+    program_filter: Option<&str>,
+    deepen: bool,
+    max_priority: Option<u8>,
+    allow_repeat: bool,
+    in_flight: &InFlightSectors,
+    preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
+) -> io::Result<BatchPlan> {
     let report = list_survey_sectors_filtered(inventory_path, false, false, program_filter)?;
     let global_open_sectors = if program_filter.is_some() {
         list_survey_sectors(inventory_path, true, None)?.open_sectors
@@ -1349,10 +1381,19 @@ pub fn plan_contributor_batch_with_repeat_options(
 
     let mut keys_cache: BTreeMap<String, Vec<String>> = preloaded_keys.cloned().unwrap_or_default();
     let mut tasks = Vec::new();
+    let mut skipped_in_flight = 0usize;
 
     for cand in ordered {
         if tasks.len() >= target_count {
             break;
+        }
+        if let Some(pr) = in_flight.get(&cand.sector_id) {
+            eprintln!(
+                "[plan] Skipping {}: already in open pull request #{pr}",
+                cand.sector_id
+            );
+            skipped_in_flight += 1;
+            continue;
         }
         let Some(spec) = specs_by_id.get(&cand.sector_id) else {
             continue;
@@ -1426,7 +1467,10 @@ pub fn plan_contributor_batch_with_repeat_options(
     }
 
     if tasks.is_empty() {
-        let msg = if report.network_up_to_date {
+        let msg = if skipped_in_flight > 0 {
+            "Every sector that still needs work is already covered by an open pull request. \
+             Wait for those to merge, or re-run with `--ignore-open-prs` to plan them anyway."
+        } else if report.network_up_to_date {
             "Network is up to date (à jour) with all currently released NASA Roman datasets! \
              No unscanned, partial, or missing-asteroid (RCTD1) sectors remain. \
              Re-run with `--allow-repeat` to intentionally run a repeat/consensus scan."

@@ -1227,9 +1227,22 @@ enum BatchAction {
         #[arg(long, default_value_t = false)]
         allow_repeat: bool,
 
-        /// Skip automatic pre-plan inventory sync from GitHub (use local inventory only)
+        /// Skip automatic pre-plan inventory sync and open pull request check (fully offline)
         #[arg(long, default_value_t = false)]
         no_sync: bool,
+
+        /// Also plan sectors that are already covered by someone's open pull request
+        #[arg(long, default_value_t = false)]
+        ignore_open_prs: bool,
+
+        /// Claim the planned sectors right away with a draft pull request, so nobody else is handed
+        /// them (needs the GitHub CLI `gh`). Without this flag you are asked, if `gh` is signed in
+        #[arg(long, default_value_t = false, conflicts_with_all = ["no_claim", "no_sync", "ignore_open_prs"])]
+        claim: bool,
+
+        /// Neither claim the planned sectors nor ask about it
+        #[arg(long, default_value_t = false)]
+        no_claim: bool,
 
         /// Local working directory where temporary sector archives will be ingested
         #[arg(long, default_value = "out/batch_work")]
@@ -1310,6 +1323,65 @@ fn default_threads(opt: Option<usize>) -> usize {
             .map(|n| n.get())
             .unwrap_or(4)
     })
+}
+
+/// Asks whether to claim the planned sectors. Never asks in scripts or when `gh` is not signed in.
+fn confirm_claim(plan: &roman_star_analyzer::batch::BatchPlan) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !roman_star_analyzer::claims::can_claim() {
+        eprintln!(
+            "[claim] These sectors are not claimed, so others can be handed them too. Re-run with `--claim` (needs `gh auth login`)."
+        );
+        return false;
+    }
+    eprint!(
+        "[claim] Open a draft pull request so nobody else scans these {} sector(s)? [Y/n] ",
+        plan.tasks.len()
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .is_ok_and(|n| {
+            n > 0
+                && matches!(
+                    answer.trim().to_ascii_lowercase().as_str(),
+                    "" | "y" | "yes"
+                )
+        })
+}
+
+/// Claims every sector in `plan` and removes the ones that someone else claimed first.
+fn claim_plan(
+    plan: &mut roman_star_analyzer::batch::BatchPlan,
+    plan_path: &std::path::Path,
+    known: &std::collections::BTreeSet<String>,
+) -> std::io::Result<()> {
+    let sectors = plan.tasks.iter().map(|t| t.sector_id.clone()).collect();
+    let claim = roman_star_analyzer::claims::claim_sectors(&sectors, known)?;
+    for (sector, pr) in &claim.lost {
+        eprintln!(
+            "[claim] {sector} was claimed first in pull request #{pr}; removed from this plan"
+        );
+    }
+    if !claim.lost.is_empty() {
+        plan.tasks
+            .retain(|t| !claim.lost.contains_key(&t.sector_id));
+        std::fs::write(
+            plan_path,
+            serde_json::to_vec_pretty(plan).map_err(std::io::Error::other)?,
+        )?;
+    }
+    let Some(url) = claim.url else {
+        return Err(std::io::Error::other(
+            "someone else claimed all of these sectors first; run `batch plan` again",
+        ));
+    };
+    let (repo, branch) = claim.branch;
+    eprintln!("[claim] Claimed in {url}");
+    eprintln!("[claim] When you are done, push your shards to branch '{branch}' of {repo} and mark it ready for review");
+    Ok(())
 }
 
 fn main() {
@@ -2871,6 +2943,9 @@ fn main() {
                 max_priority,
                 allow_repeat,
                 no_sync,
+                ignore_open_prs,
+                claim,
+                no_claim,
                 work_dir,
                 out,
             } => {
@@ -2899,7 +2974,33 @@ fn main() {
                 let inv_path = inventory
                     .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
                 let eff_max_p = max_priority.or(if candidates_only { Some(1) } else { None });
-                let plan = roman_star_analyzer::batch::plan_contributor_batch_with_repeat_options(
+                // Step 2: Leave out sectors that someone already has in an open pull request.
+                let mut in_flight = roman_star_analyzer::claims::InFlightSectors::new();
+                let known: std::collections::BTreeSet<String> =
+                    roman_star_analyzer::batch::canonical_survey_sectors(None)
+                        .into_iter()
+                        .map(|s| s.sector_id)
+                        .collect();
+                if !no_sync && !ignore_open_prs {
+                    match roman_star_analyzer::claims::fetch_in_flight_sectors(
+                        roman_star_analyzer::claims::DEFAULT_OPEN_PULLS_URL,
+                        &known,
+                    ) {
+                        Ok(found) => {
+                            eprintln!(
+                                "[plan] {} sector(s) already in open pull requests",
+                                found.len()
+                            );
+                            in_flight = found;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[plan] WARN: Could not check open pull requests ({e}); sectors in this plan may already be in flight"
+                            );
+                        }
+                    }
+                }
+                let mut plan = roman_star_analyzer::batch::plan_contributor_batch_excluding(
                     &inv_path,
                     &out,
                     &work_dir,
@@ -2909,12 +3010,20 @@ fn main() {
                     deepen || eff_max_p.is_some(),
                     eff_max_p,
                     allow_repeat,
+                    &in_flight,
                     None,
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("Batch plan failed: {e}");
                     std::process::exit(1);
                 });
+                // Step 3: Claim the sectors before hours of downloads start, not when they are done.
+                if claim || (!no_claim && !no_sync && !ignore_open_prs && confirm_claim(&plan)) {
+                    if let Err(e) = claim_plan(&mut plan, &out, &known) {
+                        eprintln!("[claim] The plan was written, but not claimed: {e}");
+                        std::process::exit(1);
+                    }
+                }
                 println!("{}", serde_json::to_string_pretty(&plan).unwrap());
             }
             BatchAction::Run {
