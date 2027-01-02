@@ -942,6 +942,41 @@ fn find_compatible_seed_archive(
     best
 }
 
+/// Where a work archive that no longer matches its plan is kept until its replacement is complete.
+fn replaced_archive_dir(arc_dir: &Path) -> PathBuf {
+    let name = arc_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive");
+    arc_dir.with_file_name(format!(".{name}.replaced"))
+}
+
+/// Puts an archive back that was set aside for a replacement that did not work out.
+fn restore_replaced_archive(arc_dir: &Path, replaced_dir: &Path) {
+    if replaced_dir.exists() {
+        let _ = fs::remove_dir_all(arc_dir);
+        let _ = fs::rename(replaced_dir, arc_dir);
+    }
+}
+
+/// Moves `arc_dir` to `replaced_dir`. When an earlier run already left an archive there and was
+/// interrupted, the one with more exposures is kept.
+fn set_aside_archive(arc_dir: &Path, replaced_dir: &Path) -> io::Result<()> {
+    let epochs = |dir: &Path| {
+        RomanArchive::open_existing(dir)
+            .and_then(|a| a.load_manifest())
+            .map(|m| m.epochs.len())
+            .unwrap_or(0)
+    };
+    if replaced_dir.exists() {
+        if epochs(replaced_dir) > epochs(arc_dir) {
+            return fs::remove_dir_all(arc_dir);
+        }
+        fs::remove_dir_all(replaced_dir)?;
+    }
+    fs::rename(arc_dir, replaced_dir)
+}
+
 /// Copies a verified/local seed archive cleanly into `dst_dir` for an infill pass, omitting
 /// `verification.json`, `contribution.json`, and derived `analysis/` artifacts so the deepened
 /// archive gets freshly reanalyzed and never carries over stale receipts.
@@ -952,7 +987,9 @@ fn copy_seed_archive_clean(seed_dir: &Path, dst_dir: &Path) -> io::Result<()> {
         seed_dir.to_path_buf()
     };
     let seed_dir = hydrated_seed.as_path();
-    if fs::canonicalize(seed_dir).ok() == fs::canonicalize(dst_dir).ok() {
+    // A missing seed must be an error: comparing two failed lookups would count as "same path".
+    let seed_real = fs::canonicalize(seed_dir)?;
+    if fs::canonicalize(dst_dir).is_ok_and(|dst_real| dst_real == seed_real) {
         return Ok(());
     }
     if dst_dir.exists() {
@@ -1584,15 +1621,28 @@ pub fn run_contributor_batch_with_options(
             plan.tasks[idx].status = "pending".to_string();
         }
         // If a stale or mismatched local work archive already exists (e.g., from an earlier
-        // wrong pointing or different plan), reset it cleanly before ingesting the new plan!
+        // wrong pointing or different plan), move it out of the way before ingesting the new plan!
+        // It can hold hours of finished work, so it is only deleted once its replacement is complete.
+        let replaced_dir = replaced_archive_dir(&arc_dir);
         if arc_dir.join("manifest.json").exists() && !existing_matches_plan(&arc_dir) {
             eprintln!(
-                "[batch {}/{}] Existing work archive '{}' does not match current plan URLs; resetting clean work directory",
+                "[batch {}/{}] Existing work archive '{}' does not match current plan URLs; keeping it as '{}' until the new one is complete",
                 idx + 1,
                 total_tasks,
-                arc_dir.display()
+                arc_dir.display(),
+                replaced_dir.display()
             );
-            let _ = fs::remove_dir_all(&arc_dir);
+            if let Err(e) = set_aside_archive(&arc_dir, &replaced_dir) {
+                plan.tasks[idx].status = "failed".to_string();
+                plan.tasks[idx].last_error =
+                    Some(format!("Failed to set existing work archive aside: {e}"));
+                failed += 1;
+                fs::write(
+                    plan_path,
+                    serde_json::to_vec_pretty(&plan).map_err(io::Error::other)?,
+                )?;
+                continue;
+            }
         }
         // For infill passes, copy the verified seed archive into `arc_dir` when needed so
         // new exposures append incrementally onto the existing master catalog!
@@ -1606,7 +1656,15 @@ pub fn run_contributor_batch_with_options(
                     seed_str,
                     seed_epochs
                 );
-                if let Err(e) = copy_seed_archive_clean(Path::new(seed_str), &arc_dir) {
+                // The seed can be the very archive that was just set aside.
+                let seed_path = if Path::new(seed_str) == arc_dir {
+                    replaced_dir.as_path()
+                } else {
+                    Path::new(seed_str)
+                };
+                if let Err(e) = copy_seed_archive_clean(seed_path, &arc_dir) {
+                    // Put the previous archive back instead of leaving nothing behind.
+                    restore_replaced_archive(&arc_dir, &replaced_dir);
                     plan.tasks[idx].status = "failed".to_string();
                     plan.tasks[idx].last_error = Some(format!("Failed to seed archive: {e}"));
                     failed += 1;
@@ -1702,12 +1760,17 @@ pub fn run_contributor_batch_with_options(
                     plan.tasks[idx].status = "completed".to_string();
                     plan.tasks[idx].last_error = None;
                     completed += 1;
+                    let _ = fs::remove_dir_all(&replaced_dir);
                 }
             }
             Err(e) => {
                 plan.tasks[idx].status = "failed".to_string();
                 plan.tasks[idx].last_error = Some(e.to_string());
                 failed += 1;
+                // Nothing was ingested yet, so there is nothing to resume: undo the replacement.
+                if !arc_dir.join("manifest.json").exists() {
+                    restore_replaced_archive(&arc_dir, &replaced_dir);
+                }
             }
         }
         scratch_bytes_freed += cleanup_archive_scratch(&arc_dir).unwrap_or(0);
