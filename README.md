@@ -220,7 +220,7 @@ We hold our pipeline to strict research honesty:
 | Command | Purpose |
 |---|---|
 | `sectors` | List canonical Roman survey sectors (`1054` Bulge & `1018` LMC) and filter `--open` targets against `inventory/community_inventory.json` |
-| `batch plan\|run\|export` | End-to-end resumable multi-sector contributor workflow: discover open sectors, stream/extract with RAII cleanup, export & policy-verify PR batches |
+| `batch plan\|run\|export` | End-to-end resumable multi-sector contributor workflow: discover open sectors, stream/extract with RAII cleanup, export & policy-verify PR batches (`batch run --raw-cache <DIR>` keeps the downloaded exposures for later runs) |
 | `sync-inventory` | Fetch latest `inventory/community_inventory.json` from GitHub via ETag conditional GET |
 | `export-shard` | Export a sanitized, privacy-stripped Contribution Shard (`--force` required to overwrite an existing shard) |
 | `verify-contribution` | Zero-trust single-shard verifier (origin allowlist, size caps, profile check, offline reanalysis, STScI S3 replay; 100% replay on planet claims) |

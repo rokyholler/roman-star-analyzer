@@ -1496,6 +1496,17 @@ pub fn run_contributor_batch_with_options(
     resume: bool,
     forced_new_sources: bool,
 ) -> io::Result<BatchRunReport> {
+    run_contributor_batch_with_raw_cache(plan_path, resume, forced_new_sources, None)
+}
+
+/// Same as [`run_contributor_batch_with_options`], but keeps downloaded exposures in `raw_cache`
+/// and reuses them in later runs (see [`crate::rawcache`]).
+pub fn run_contributor_batch_with_raw_cache(
+    plan_path: &Path,
+    resume: bool,
+    forced_new_sources: bool,
+    raw_cache: Option<&Path>,
+) -> io::Result<BatchRunReport> {
     let mut plan: BatchPlan = serde_json::from_slice(&fs::read(plan_path)?).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1659,6 +1670,7 @@ pub fn run_contributor_batch_with_options(
             forced_new_sources,
             store_stamps: false,
             keep_raw: false,
+            raw_cache_dir: raw_cache.map(Path::to_path_buf),
             run_analysis: true,
             reanalyze: ReanalyzeConfig {
                 aperture: ApertureChoice::R25,

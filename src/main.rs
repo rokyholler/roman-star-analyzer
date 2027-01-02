@@ -1254,6 +1254,10 @@ enum BatchAction {
         /// photometry across ALL epochs to `analysis/new_sources.json`
         #[arg(long, default_value_t = false)]
         forced_new_sources: bool,
+
+        /// Keep downloaded exposures in this directory (~207 MB each) and reuse them in later runs
+        #[arg(long)]
+        raw_cache: Option<PathBuf>,
     },
 
     /// Sanitize & export all completed sectors in a batch plan into `contributions/<sector>/<handle>/`
@@ -2144,6 +2148,7 @@ fn main() {
                 canonical_catalog: catalog,
                 store_stamps: stamps,
                 keep_raw,
+                raw_cache_dir: None,
                 use_dumo: !no_dumo,
                 forced_new_sources,
                 run_analysis: !no_analyze,
@@ -2921,11 +2926,13 @@ fn main() {
                 plan,
                 resume,
                 forced_new_sources,
+                raw_cache,
             } => {
-                let rep = roman_star_analyzer::batch::run_contributor_batch_with_options(
+                let rep = roman_star_analyzer::batch::run_contributor_batch_with_raw_cache(
                     &plan,
                     resume,
                     forced_new_sources,
+                    raw_cache.as_deref(),
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("Batch run failed: {e}");

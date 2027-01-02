@@ -14,6 +14,7 @@ pub mod instrument;
 pub mod io;
 pub mod lookup;
 pub mod planet;
+pub mod rawcache;
 pub mod registry;
 pub mod share;
 pub mod stats;
