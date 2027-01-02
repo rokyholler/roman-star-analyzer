@@ -769,6 +769,15 @@ enum Commands {
         /// Extra top qualifying variable candidates from `all_candidates.json` to also stamp (default: 0)
         #[arg(long, default_value_t = 0)]
         buffer: usize,
+
+        /// Maximum evenly-spaced epochs to stamp per chip (0 = all accepted epochs; always includes
+        /// exact event min/max frames on planet/lens, flare, and outburst discoveries)
+        #[arg(long, default_value_t = 0)]
+        max_epochs: usize,
+
+        /// Write gzipped `candidate_stamps.json.gz` (automatic when `proof_packets.json.gz` exists)
+        #[arg(long, default_value_t = false)]
+        gzip: bool,
     },
 
     /// Extract a sub-pixel-aligned, native-resolution (`0.11"/px`) multi-timestamp cutout cube
@@ -3191,9 +3200,11 @@ fn main() {
             archive,
             cache_dir,
             buffer,
+            max_epochs,
+            gzip,
         } => {
-            let rep = roman_star_analyzer::timeseries::backfill_candidate_stamps(
-                &archive, &cache_dir, buffer,
+            let rep = roman_star_analyzer::timeseries::backfill_candidate_stamps_with_options(
+                &archive, &cache_dir, buffer, max_epochs, gzip,
             )
             .unwrap_or_else(|e| {
                 eprintln!("backfill-stamps failed: {e}");

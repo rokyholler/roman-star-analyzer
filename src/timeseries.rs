@@ -455,28 +455,97 @@ pub fn backfill_candidate_stamps(
     cache_dir: &Path,
     extra_buffer: usize,
 ) -> io::Result<BackfillStampsReport> {
-    let t_start = Instant::now();
-    let hydrated_dir = crate::blob::hydrate_shard_to_cache(shard_dir, cache_dir, true)?;
-    let is_thin = hydrated_dir != shard_dir;
-    let archive = RomanArchive::open_existing(&hydrated_dir)?;
-    let manifest = archive.load_manifest()?;
-    let catalog = archive.load_catalog()?;
+    backfill_candidate_stamps_with_options(shard_dir, cache_dir, extra_buffer, 0, false)
+}
 
+/// Same as [`backfill_candidate_stamps`], with support for `release_ref.json` / `.json.gz`
+/// pre-analyzed shards, optional `--max-epochs` sampling (preserving exact event frames on
+/// planet/lens, flare, and outburst packets), and gzipped `candidate_stamps.json.gz` output.
+pub fn backfill_candidate_stamps_with_options(
+    shard_dir: &Path,
+    cache_dir: &Path,
+    extra_buffer: usize,
+    max_epochs: usize,
+    gzip_output: bool,
+) -> io::Result<BackfillStampsReport> {
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let t_start = Instant::now();
     let shard_analysis = shard_dir.join("analysis");
-    let pp_path = shard_analysis.join("proof_packets.json");
-    let mut target_ids: BTreeSet<usize> = BTreeSet::new();
-    if let Ok(pp_bytes) = fs::read(&pp_path) {
-        if let Ok(pkts) = serde_json::from_slice::<Vec<ProofPacket>>(&pp_bytes) {
-            for p in pkts {
-                target_ids.insert(p.star_id);
-            }
-        }
-    }
+    let pp_gz_path = shard_analysis.join("proof_packets.json.gz");
+    let pp_raw_path = shard_analysis.join("proof_packets.json");
+    let pp_was_gz = pp_gz_path.exists();
+
+    let mut packets: Vec<ProofPacket> = if pp_was_gz {
+        let f = fs::File::open(&pp_gz_path)?;
+        serde_json::from_reader(GzDecoder::new(f)).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Failed to parse {}: {e}", pp_gz_path.display()),
+            )
+        })?
+    } else if pp_raw_path.exists() {
+        serde_json::from_slice(&fs::read(&pp_raw_path)?).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Failed to parse {}: {e}", pp_raw_path.display()),
+            )
+        })?
+    } else {
+        Vec::new()
+    };
+
+    let is_release_backed = !crate::blob::is_thin_shard(shard_dir)
+        && !shard_dir.join("catalog.rcc1").exists()
+        && shard_dir.join("release_ref.json").exists();
+
+    let (hydrated_dir, is_thin, archive_opt, manifest, catalog) = if is_release_backed {
+        let manifest: crate::archive::ArchiveManifest =
+            serde_json::from_slice(&fs::read(shard_dir.join("manifest.json"))?).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Failed to parse manifest.json: {e}"),
+                )
+            })?;
+        let cat: Vec<crate::archive::ArchiveStar> = packets
+            .iter()
+            .map(|p| crate::archive::ArchiveStar {
+                id: p.star_id,
+                x_ref: p.x_ref,
+                y_ref: p.y_ref,
+                ra_deg: p.ra_deg,
+                dec_deg: p.dec_deg,
+                ref_flux_r15: 1.0,
+                ref_flux_r25: 1.0,
+                ref_flux_r35: 1.0,
+                ref_snr: p.median_snr,
+                fwhm_px: p.fwhm_px,
+                sharpness: p.sharpness,
+                roundness: p.roundness,
+                psf_chi2: 1.0,
+                is_extended: p.is_extended,
+            })
+            .collect();
+        (shard_dir.to_path_buf(), false, None, manifest, cat)
+    } else {
+        let hydrated_dir = crate::blob::hydrate_shard_to_cache(shard_dir, cache_dir, true)?;
+        let is_thin = hydrated_dir != shard_dir;
+        let archive = RomanArchive::open_existing(&hydrated_dir)?;
+        let manifest = archive.load_manifest()?;
+        let catalog = archive.load_catalog()?;
+        (hydrated_dir, is_thin, Some(archive), manifest, catalog)
+    };
+
+    let mut target_ids: BTreeSet<usize> = packets.iter().map(|p| p.star_id).collect();
     if extra_buffer > 0 {
-        for cand_path in [
-            shard_analysis.join("all_candidates.json"),
-            archive.analysis_dir().join("all_candidates.json"),
-        ] {
+        let mut cand_paths = vec![shard_analysis.join("all_candidates.json")];
+        if let Some(ref arc) = archive_opt {
+            cand_paths.push(arc.analysis_dir().join("all_candidates.json"));
+        }
+        for cand_path in cand_paths {
             if let Ok(bytes) = fs::read(&cand_path) {
                 if let Ok(cands) = serde_json::from_slice::<Vec<QualifyingCandidateEntry>>(&bytes) {
                     for c in cands.iter().take(extra_buffer) {
@@ -488,14 +557,27 @@ pub fn backfill_candidate_stamps(
         }
     }
 
-    let mut store: CandidateStampStore = fs::read(shard_analysis.join("candidate_stamps.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(CandidateStampStore {
-            schema_version: 1,
-            stamp_size: STAMP_SIZE,
-            stars: BTreeMap::new(),
-        });
+    let cs_gz_path = shard_analysis.join("candidate_stamps.json.gz");
+    let cs_raw_path = shard_analysis.join("candidate_stamps.json");
+    let mut store: CandidateStampStore = if cs_gz_path.exists() {
+        fs::File::open(&cs_gz_path)
+            .ok()
+            .and_then(|f| serde_json::from_reader(GzDecoder::new(f)).ok())
+            .unwrap_or(CandidateStampStore {
+                schema_version: 1,
+                stamp_size: STAMP_SIZE,
+                stars: BTreeMap::new(),
+            })
+    } else {
+        fs::read(&cs_raw_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(CandidateStampStore {
+                schema_version: 1,
+                stamp_size: STAMP_SIZE,
+                stars: BTreeMap::new(),
+            })
+    };
     store.schema_version = 1;
     store.stamp_size = STAMP_SIZE;
 
@@ -510,17 +592,68 @@ pub fn backfill_candidate_stamps(
         .map(|(i, s)| (s.id, i))
         .collect();
 
-    let tmp_dir = hydrated_dir.join("_backfill_stamps_tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    if target_catalog.is_empty() {
+        return Ok(BackfillStampsReport {
+            archive_dir: shard_dir.display().to_string(),
+            target_stars: 0,
+            epochs_fetched: 0,
+            frames_added: 0,
+            total_stars_in_store: store.stars.len(),
+            elapsed_sec: (t_start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        });
+    }
 
-    let work_epochs: Vec<(usize, Vec<usize>)> = manifest
+    let accepted_indices: Vec<usize> = manifest
         .epochs
         .iter()
         .enumerate()
-        .filter_map(|(ei, ep)| {
-            if !ep.alignment_accepted {
-                return None;
+        .filter_map(|(ei, ep)| ep.alignment_accepted.then_some(ei))
+        .collect();
+
+    let selected_epoch_set: BTreeSet<usize> =
+        if max_epochs > 0 && accepted_indices.len() > max_epochs {
+            let mut chosen = BTreeSet::new();
+            let n = accepted_indices.len();
+            if max_epochs == 1 {
+                chosen.insert(accepted_indices[0]);
+            } else {
+                for k in 0..max_epochs {
+                    let pos = k * (n - 1) / (max_epochs - 1);
+                    chosen.insert(accepted_indices[pos]);
+                }
             }
+            // Always include min_epoch & max_epoch for headline planet/lens, flare, and outburst packets
+            for p in &packets {
+                let is_headline = matches!(
+                    p.discovery_group,
+                    Some(
+                        crate::planet::DiscoveryGroup::PlanetOrLens
+                            | crate::planet::DiscoveryGroup::StellarFlare
+                            | crate::planet::DiscoveryGroup::ExplosionTransient
+                    )
+                );
+                if is_headline {
+                    if let Some(&ei) = accepted_indices.get(p.min_epoch) {
+                        chosen.insert(ei);
+                    }
+                    if let Some(&ei) = accepted_indices.get(p.max_epoch) {
+                        chosen.insert(ei);
+                    }
+                }
+            }
+            chosen
+        } else {
+            accepted_indices.iter().copied().collect()
+        };
+
+    let tmp_dir = hydrated_dir.join("_backfill_stamps_tmp");
+    fs::create_dir_all(&tmp_dir)?;
+
+    let work_epochs: Vec<(usize, Vec<usize>)> = selected_epoch_set
+        .iter()
+        .copied()
+        .filter_map(|ei| {
+            let ep = &manifest.epochs[ei];
             let missing_ids: Vec<usize> = id_to_tidx
                 .keys()
                 .copied()
@@ -546,7 +679,7 @@ pub fn backfill_candidate_stamps(
     let use_dumo = manifest.extraction_profile.use_dumo;
 
     type EpochStampBatch = (String, Vec<(usize, Vec<f32>)>);
-    for chunk in work_epochs.chunks(4) {
+    for chunk in work_epochs.chunks(8) {
         let mut results: Vec<io::Result<EpochStampBatch>> = Vec::with_capacity(chunk.len());
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
@@ -590,8 +723,11 @@ pub fn backfill_candidate_stamps(
                     for &sid in missing_ids {
                         if let Some(&ti) = id_map.get(&sid) {
                             if let Some(raw_st) = raw_stamps.get(ti) {
-                                let iso = isolate_stamp_radial(raw_st, STAMP_SIZE);
+                                let mut iso = isolate_stamp_radial(raw_st, STAMP_SIZE);
                                 if iso.len() == STAMP_SIZE * STAMP_SIZE {
+                                    for v in &mut iso {
+                                        *v = (*v * 10.0).round() / 10.0;
+                                    }
                                     out_pairs.push((sid, iso));
                                 }
                             }
@@ -632,22 +768,103 @@ pub fn backfill_candidate_stamps(
     if frames_added > 0 {
         let store_bytes = serde_json::to_vec(&store).map_err(io::Error::other)?;
         fs::create_dir_all(&shard_analysis)?;
-        fs::write(shard_analysis.join("candidate_stamps.json"), &store_bytes)?;
-        if is_thin {
-            fs::create_dir_all(archive.analysis_dir())?;
-            fs::write(
-                archive.analysis_dir().join("candidate_stamps.json"),
-                &store_bytes,
-            )?;
+        let write_gz = gzip_output || pp_was_gz;
+        if write_gz {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&store_bytes)?;
+            fs::write(&cs_gz_path, enc.finish()?)?;
+            if cs_raw_path.exists() {
+                let _ = fs::remove_file(&cs_raw_path);
+            }
+        } else {
+            fs::write(&cs_raw_path, &store_bytes)?;
         }
-        // Refresh proof_packets.json offline so stampRef/Min/Max/Diff match the newly backfilled frames
-        // while keeping manifest.json, snapshotDigest, verification.json & contributor attribution untouched!
-        let cfg = ReanalyzeConfig::default();
-        let (_sum, _pkts) = reanalyze_archive(&archive, &cfg)?;
-        if is_thin {
-            let hydrated_pp = archive.analysis_dir().join("proof_packets.json");
-            if hydrated_pp.exists() {
-                fs::copy(&hydrated_pp, shard_analysis.join("proof_packets.json"))?;
+
+        if is_release_backed {
+            // Update stampRef/stampMin/stampMax/stampDiff directly inside proof_packets without
+            // needing raw RCE3 photometry (manifest/digests/receipts stay 100% untouched!).
+            let n_pix = STAMP_SIZE * STAMP_SIZE;
+            let obs_by_acc_idx: Vec<&str> = accepted_indices
+                .iter()
+                .map(|&ei| manifest.epochs[ei].obs_id.as_str())
+                .collect();
+            for p in &mut packets {
+                let Some(smap) = store.stars.get(&p.star_id) else {
+                    continue;
+                };
+                let frames: Vec<&Vec<f32>> = smap.values().filter(|v| v.len() == n_pix).collect();
+                if frames.is_empty() {
+                    continue;
+                }
+                let mut ref_st = vec![0.0f32; n_pix];
+                let mut buf = Vec::with_capacity(frames.len());
+                for pix in 0..n_pix {
+                    buf.clear();
+                    for fr in &frames {
+                        buf.push(fr[pix]);
+                    }
+                    buf.sort_by(|a, b| a.total_cmp(b));
+                    ref_st[pix] = (buf[buf.len() / 2] * 10.0).round() / 10.0;
+                }
+                let pick_frame = |target_acc_idx: usize| -> Vec<f32> {
+                    if let Some(&obs) = obs_by_acc_idx.get(target_acc_idx) {
+                        if let Some(fr) = smap.get(obs) {
+                            if fr.len() == n_pix {
+                                return fr.clone();
+                            }
+                        }
+                    }
+                    // Fallback to nearest available accepted epoch frame
+                    let mut best: Option<(usize, &Vec<f32>)> = None;
+                    for (ai, &obs) in obs_by_acc_idx.iter().enumerate() {
+                        if let Some(fr) = smap.get(obs) {
+                            if fr.len() == n_pix {
+                                let d = ai.abs_diff(target_acc_idx);
+                                if best.is_none_or(|(bd, _)| d < bd) {
+                                    best = Some((d, fr));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|(_, fr)| fr.clone())
+                        .unwrap_or_else(|| ref_st.clone())
+                };
+                let min_st = pick_frame(p.min_epoch);
+                let max_st = pick_frame(p.max_epoch);
+                let is_dip = p.max_dip_sigma >= p.max_spike_sigma;
+                let evt_st = if is_dip { &min_st } else { &max_st };
+                let diff_st: Vec<f32> = (0..n_pix)
+                    .map(|i| ((evt_st[i] - ref_st[i]) * 10.0).round() / 10.0)
+                    .collect();
+                p.stamp_size = STAMP_SIZE;
+                p.stamp_ref = ref_st;
+                p.stamp_min = min_st;
+                p.stamp_max = max_st;
+                p.stamp_diff = diff_st;
+            }
+            let pp_bytes = serde_json::to_vec(&packets).map_err(io::Error::other)?;
+            if pp_was_gz || gzip_output {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(&pp_bytes)?;
+                fs::write(&pp_gz_path, enc.finish()?)?;
+            } else {
+                fs::write(&pp_raw_path, &pp_bytes)?;
+            }
+        } else if let Some(ref archive) = archive_opt {
+            if is_thin {
+                fs::create_dir_all(archive.analysis_dir())?;
+                fs::write(
+                    archive.analysis_dir().join("candidate_stamps.json"),
+                    &store_bytes,
+                )?;
+            }
+            let cfg = ReanalyzeConfig::default();
+            let (_sum, _pkts) = reanalyze_archive(archive, &cfg)?;
+            if is_thin {
+                let hydrated_pp = archive.analysis_dir().join("proof_packets.json");
+                if hydrated_pp.exists() {
+                    fs::copy(&hydrated_pp, shard_analysis.join("proof_packets.json"))?;
+                }
             }
         }
     }
