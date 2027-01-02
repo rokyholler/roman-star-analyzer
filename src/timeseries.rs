@@ -181,6 +181,8 @@ pub struct IngestConfig {
     pub canonical_catalog: Option<PathBuf>,
     pub store_stamps: bool,
     pub keep_raw: bool,
+    /// Keep downloaded exposures in this directory and reuse them in later runs (see `rawcache`).
+    pub raw_cache_dir: Option<PathBuf>,
     /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry.
     pub use_dumo: bool,
     /// Spool aligned frames into a bounded-RAM, RAII-cleaned tiled LZ4 scratch directory during
@@ -202,6 +204,7 @@ impl Default for IngestConfig {
             canonical_catalog: None,
             store_stamps: false,
             keep_raw: false,
+            raw_cache_dir: None,
             use_dumo: true,
             forced_new_sources: false,
             run_analysis: true,
@@ -1437,7 +1440,8 @@ pub fn ingest_l2_series(
         .map(|(i, s)| (i, s.clone()))
         .collect();
     let prefetch_k = configured_prefetch_workers();
-    let stream_in_memory = !cfg.keep_raw;
+    let raw_cache = cfg.raw_cache_dir.clone();
+    let stream_in_memory = !cfg.keep_raw && raw_cache.is_none();
     let mut prefetcher = if pending_remote.len() >= 2 && prefetch_k > 1 {
         Some(SourcePrefetcher::start(
             pending_remote,
@@ -1448,6 +1452,7 @@ pub fn ingest_l2_series(
                 prefetch_k
             },
             stream_in_memory,
+            raw_cache.clone(),
         ))
     } else {
         None
@@ -1472,6 +1477,8 @@ pub fn ingest_l2_series(
             } else {
                 materialize_source(src, &tmp_dir, idx)?
             }
+        } else if let (Some(cache), true) = (&raw_cache, src.starts_with("https://")) {
+            materialize_source_cached(src, &tmp_dir, idx, cache)?
         } else if stream_in_memory && (src.starts_with("http://") || src.starts_with("https://")) {
             materialize_source_streaming(src, &tmp_dir, idx)?
         } else {
@@ -7539,6 +7546,7 @@ impl SourcePrefetcher {
         tmp_dir: PathBuf,
         max_in_flight: usize,
         stream_in_memory: bool,
+        raw_cache: Option<PathBuf>,
     ) -> Self {
         let cap = max_in_flight.clamp(1, 8);
         let shared = std::sync::Arc::new((
@@ -7554,6 +7562,7 @@ impl SourcePrefetcher {
         for _ in 0..cap {
             let sh = std::sync::Arc::clone(&shared);
             let td = tmp_dir.clone();
+            let cache = raw_cache.clone();
             handles.push(std::thread::spawn(move || loop {
                 let job = {
                     let (mtx, cv) = &*sh;
@@ -7574,7 +7583,9 @@ impl SourcePrefetcher {
                     }
                 };
                 let (idx, url) = job;
-                let res = if stream_in_memory {
+                let res = if let Some(ref cache) = cache {
+                    materialize_source_cached(&url, &td, idx, cache)
+                } else if stream_in_memory {
                     materialize_source_streaming(&url, &td, idx)
                 } else {
                     materialize_source(&url, &td, idx)
@@ -7786,6 +7797,57 @@ impl Drop for MaterializedSource {
     fn drop(&mut self) {
         self.cleanup_now();
     }
+}
+
+/// Like `materialize_source`, but keeps remote exposures in `cache_dir` and reuses intact copies.
+fn materialize_source_cached(
+    src: &str,
+    tmp_dir: &Path,
+    idx: usize,
+    cache_dir: &Path,
+) -> io::Result<MaterializedSource> {
+    let remote_etag = || {
+        let out = Command::new("curl")
+            .args(["-fsSIL", "--connect-timeout", "20", "--max-time", "30"])
+            .arg(src)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("etag"))
+            .map(|(_, v)| v.trim().trim_matches('"').to_string())
+            .next_back()
+    };
+    if let Some((path, entry)) = crate::rawcache::lookup(cache_dir, src, remote_etag) {
+        return Ok(MaterializedSource {
+            local_path: path,
+            is_temp: false,
+            raw_bytes: entry.bytes,
+            input_sha256: entry.sha256,
+            etag: entry.etag,
+            version_id: entry.version_id,
+            preloaded_img: None,
+        });
+    }
+    let mut dl = materialize_source(src, tmp_dir, idx)?;
+    let entry = crate::rawcache::RawCacheEntry {
+        source_uri: src.to_string(),
+        bytes: dl.raw_bytes,
+        sha256: dl.input_sha256.clone(),
+        etag: dl.etag.clone(),
+        version_id: dl.version_id.clone(),
+    };
+    match crate::rawcache::store(cache_dir, &dl.local_path, &entry) {
+        Ok(path) => {
+            dl.local_path = path;
+            dl.is_temp = false;
+        }
+        // A full or read-only cache must not stop the scan.
+        Err(e) => eprintln!("[raw-cache] WARN: could not keep {src}: {e}"),
+    }
+    Ok(dl)
 }
 
 fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<MaterializedSource> {
