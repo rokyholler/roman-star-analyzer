@@ -930,6 +930,89 @@ pub fn check_shard_size_limits(root: &Path) -> io::Result<(u64, Vec<String>)> {
     Ok((total, errs))
 }
 
+/// Shrinks the two regenerable evidence files (`proof_packets.json`, `candidate_stamps.json`) until
+/// the shard at `root` respects `max_file_bytes` and `max_total_bytes`. Returns `(kept, total)`
+/// Proof Packets when something was dropped, or `None` when nothing was or could be.
+///
+/// `proof_packets.json` is ranked strongest first, so packets are dropped from the end, together
+/// with the stamps of stars that no longer have one. Transit and microlensing candidates are never
+/// dropped. Photometry is not touched: the trusted inventory build regenerates the complete packet
+/// list from it, so this only limits what travels through the pull request.
+pub fn fit_analysis_to_limits(
+    root: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> io::Result<Option<(usize, usize)>> {
+    let analysis = root.join("analysis");
+    let packets_path = analysis.join("proof_packets.json");
+    let stamps_path = analysis.join("candidate_stamps.json");
+    let len = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+
+    let evidence_bytes = len(&packets_path) + len(&stamps_path);
+    let (shard_bytes, _) = check_shard_size_limits(root)?;
+    let fits = |packets: u64, stamps: u64| {
+        packets <= max_file_bytes
+            && stamps <= max_file_bytes
+            && shard_bytes - evidence_bytes + packets + stamps <= max_total_bytes
+    };
+    if fits(len(&packets_path), len(&stamps_path)) {
+        return Ok(None);
+    }
+
+    // Kept as raw JSON so that fields unknown to this build survive the round trip.
+    let Some(packets) = fs::read(&packets_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+    else {
+        return Ok(None);
+    };
+    let stamps = fs::read(&stamps_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+
+    let is_planet_or_lens = |p: &serde_json::Value| {
+        p["classification"].as_str().is_some_and(|c| {
+            c == "transit_candidate"
+                || c == "microlensing_candidate"
+                || c == "microlensing_planet_candidate"
+        })
+    };
+    let must_keep = packets
+        .iter()
+        .rposition(is_planet_or_lens)
+        .map_or(1, |last| last + 1);
+
+    let mut keep = packets.len();
+    while keep > must_keep {
+        keep = (keep * 9 / 10).max(must_keep);
+        let packet_bytes = serde_json::to_vec(&packets[..keep]).map_err(io::Error::other)?;
+        let stamp_bytes = match stamps.clone() {
+            Some(mut store) => {
+                let stars: BTreeSet<String> = packets[..keep]
+                    .iter()
+                    .map(|p| p["starId"].to_string())
+                    .collect();
+                if let Some(all) = store["stars"].as_object_mut() {
+                    all.retain(|id, _| stars.contains(id));
+                }
+                Some(serde_json::to_vec(&store).map_err(io::Error::other)?)
+            }
+            None => None,
+        };
+        let stamp_len = stamp_bytes
+            .as_ref()
+            .map_or_else(|| len(&stamps_path), |b| b.len() as u64);
+        if fits(packet_bytes.len() as u64, stamp_len) {
+            fs::write(&packets_path, packet_bytes)?;
+            if let Some(bytes) = stamp_bytes {
+                fs::write(&stamps_path, bytes)?;
+            }
+            return Ok(Some((keep, packets.len())));
+        }
+    }
+    Ok(None)
+}
+
 fn packets_claim_planet(packets: &[ProofPacket], reg: Option<&CandidateRegistry>) -> bool {
     let reg_map: BTreeMap<usize, &str> = reg
         .map(|r| {
@@ -1348,6 +1431,19 @@ fn export_contribution_shard_internal(
     }
 
     let claims_planet = packets_claim_planet(&packets, reg_opt.as_ref());
+    // Deep shards can outgrow the pull request limits through their evidence files alone.
+    // Leave 64 KiB for `contribution.json`, which is written below.
+    if !thin {
+        if let Some((kept, total)) = fit_analysis_to_limits(
+            &stage_dir,
+            MAX_CONTRIBUTION_FILE_BYTES,
+            MAX_CONTRIBUTION_TOTAL_BYTES - 64 * 1024,
+        )? {
+            eprintln!(
+                "[export] {sector_id}: kept the {kept} strongest of {total} Proof Packets to fit the size limits (photometry is complete)"
+            );
+        }
+    }
     let (pre_total_bytes, _) = check_shard_size_limits(&stage_dir)?;
 
     let mut meta = ContributionMetadata {
