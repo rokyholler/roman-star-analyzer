@@ -373,6 +373,21 @@ test('theater.js avoids cross-module state ReferenceError and never labels missi
     src.includes('const hasPerEpochFrame =') && src.includes('epochIdx >= 0') && src.includes('? (hasPerEpochFrame ? item.epochStamps[epochIdx] : null)'),
     'drawIsolatedSingleStar must NOT substitute stampRef for missing per-epoch frames'
   );
+  assert.equal(
+    src.includes('VISUALIZATION (NO FRAME)'),
+    false,
+    'renderDetailFrame must never flash synthetic VISUALIZATION (NO FRAME) placeholders'
+  );
+  assert.ok(
+    src.includes('function findNearestRealVisit(') && src.includes('const resolvedFrame = findNearestRealVisit(visits, idx);'),
+    'renderDetailFrame must hold the nearest genuine Roman F146 cutout instead of placeholder graphics'
+  );
+  const filmstripFn = src.slice(src.indexOf('function buildDetailFilmstrip('), src.indexOf('function decodeMoverB64('));
+  assert.equal(
+    filmstripFn.includes('drawIsolatedSingleStar'),
+    false,
+    'buildDetailFilmstrip must only show genuine archived Roman F146 cutouts (no placeholder orbs)'
+  );
 });
 
 test('7-group Discovery Ledger supports movers, transients, evidence badges, and groupCounts', () => {

@@ -1332,11 +1332,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     c.fillStyle = mode === 'diff' ? '#0c0f18' : '#050811';
     c.fillRect(0, 0, s, s);
     if (!frame) {
-      // Honest placeholder when epoch has no archived real frame
+      // Honest empty state when an epoch has no archived real cutout
       c.fillStyle = 'rgba(148,163,184,0.65)';
       c.font = '600 10px -apple-system, sans-serif';
       c.textAlign = 'center';
-      c.fillText(mode === 'diff' ? 'NO EPOCH FRAME' : 'VISUALIZATION', s * 0.5, s * 0.52);
+      c.fillText(mode === 'diff' ? 'NO DIFFERENCE FRAME' : 'NO REAL CUTOUT', s * 0.5, s * 0.52);
       return;
     }
     const sz = baseInfo.sz;
@@ -1431,15 +1431,75 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     `;
   }
 
+  function findNearestRealVisit(visits, idx) {
+    if (!Array.isArray(visits) || visits.length === 0) return null;
+    const cur = visits[idx];
+    if (cur && cur.frame) {
+      return { visit: cur, visitIdx: idx, exact: true };
+    }
+    const targetH = Number(cur?.hours || 0);
+    let bestIdx = -1;
+    let bestDt = Infinity;
+    let bestDi = Infinity;
+    for (let i = 0; i < visits.length; i++) {
+      if (!visits[i]?.frame) continue;
+      const dt = Math.abs(Number(visits[i].hours || 0) - targetH);
+      const di = Math.abs(i - idx);
+      if (dt < bestDt - 1e-9 || (Math.abs(dt - bestDt) <= 1e-9 && di < bestDi)) {
+        bestDt = dt;
+        bestDi = di;
+        bestIdx = i;
+      }
+    }
+    return bestIdx >= 0 ? { visit: visits[bestIdx], visitIdx: bestIdx, exact: false } : null;
+  }
+
   function buildDetailFilmstrip(item) {
     const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
-    const count = Math.min(10, visits.length);
     const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, visits);
     detailFilmstripEl.innerHTML = '';
     t.detailStripCanvases = [];
 
-    for (let k = 0; k < count; k++) {
-      const idx = count <= 1 ? 0 : Math.round((k / (count - 1)) * (visits.length - 1));
+    let selectedIndices = [];
+    const isMoverMovie = Boolean(item?.moverMovie && Array.isArray(item.moverMovie.frames) && item.moverMovie.frames.length >= 2);
+    if (isMoverMovie) {
+      const count = Math.min(12, visits.length);
+      for (let k = 0; k < count; k++) {
+        const idx = count <= 1 ? 0 : Math.round((k / (count - 1)) * (visits.length - 1));
+        if (!selectedIndices.includes(idx)) selectedIndices.push(idx);
+      }
+    } else {
+      // Strictly include ONLY visits that have genuine archived Roman F146 cutouts (no synthetic placeholder orbs).
+      const realIndices = [];
+      for (let i = 0; i < visits.length; i++) {
+        if (visits[i]?.frame) realIndices.push(i);
+      }
+      if (realIndices.length === 0) return;
+
+      const maxThumbs = 12;
+      if (realIndices.length <= maxThumbs) {
+        selectedIndices = realIndices;
+      } else {
+        let extremaIdx = realIndices[0];
+        let maxDev = -1;
+        for (const ri of realIndices) {
+          const dev = Math.abs(Number(visits[ri]?.relFlux || 1) - 1);
+          if (dev > maxDev) {
+            maxDev = dev;
+            extremaIdx = ri;
+          }
+        }
+        const picked = new Set();
+        for (let k = 0; k < maxThumbs; k++) {
+          const pos = Math.round((k / (maxThumbs - 1)) * (realIndices.length - 1));
+          picked.add(realIndices[pos]);
+        }
+        picked.add(extremaIdx);
+        selectedIndices = Array.from(picked).sort((a, b) => a - b);
+      }
+    }
+
+    for (const idx of selectedIndices) {
       const v = visits[idx];
       const cell = document.createElement('div');
       cell.className = 'filmstrip-cell';
@@ -1459,12 +1519,10 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         renderDetailFrame(item, idx, t.detailClockHours);
       });
       detailFilmstripEl.appendChild(cell);
-      if (item?.moverMovie && Number.isInteger(v.moverFrameIdx)) {
+      if (isMoverMovie && Number.isInteger(v.moverFrameIdx)) {
         paintMoverZoomPatch(c.getContext('2d'), 36, item.moverMovie, v.moverFrameIdx);
       } else if (v.frame && baseInfo.hasReal) {
         paintDetailPixelGrid(c.getContext('2d'), 36, v.frame, baseInfo, 'diff', idx === baseInfo.minIdx);
-      } else {
-        drawIsolatedSingleStar(c.getContext('2d'), 36, item, v.relFlux, -1, false, v.repIdx);
       }
       t.detailStripCanvases.push({ cell, idx });
     }
@@ -1808,18 +1866,27 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const sz = baseInfo.sz;
     const isDip = Number(v.relFlux || 1) <= 0.985;
 
-    // 1. Unified visit-grouped dual pixel stage (zero NO STAMP flicker; DQ-flagged bad-pixel frames explicitly labeled!)
-    if (v.frame) {
-      paintDetailPixelGrid(detailStarCtx, 180, v.frame, baseInfo, 'raw', isDip);
+    // 1. Unified visit-grouped dual pixel stage — ALWAYS show genuine Roman F146 pixels (never synthetic placeholder orbs).
+    // On dense long-baseline sectors where 12–14 real cutouts are stored across 100+ visits, hold the nearest real cutout
+    // and clearly label its timestamp while the light-curve cursor glides across all visits.
+    const resolvedFrame = findNearestRealVisit(visits, idx);
+    if (resolvedFrame) {
+      const fv = resolvedFrame.visit;
+      const frameIsDip = Number(fv.relFlux || 1) <= 0.985;
+      paintDetailPixelGrid(detailStarCtx, 180, fv.frame, baseInfo, 'raw', frameIsDip);
       if (detailRawCaptionEl) {
-        detailRawCaptionEl.textContent = v.dqMasked
-          ? `DQ MASKED (BAD PIXEL) · ${sz}×${sz} px`
-          : `ROMAN F146 · ${sz}×${sz} px`;
+        if (resolvedFrame.exact) {
+          detailRawCaptionEl.textContent = fv.dqMasked
+            ? `DQ MASKED (BAD PIXEL) · ${sz}×${sz} px`
+            : `ROMAN F146 · ${sz}×${sz} px`;
+        } else {
+          detailRawCaptionEl.textContent = `ROMAN F146 · ${sz}×${sz} px (NEAREST +${Number(fv.hours || 0).toFixed(1)}h)`;
+        }
       }
-      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, v.frame, baseInfo, 'diff', isDip);
+      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, fv.frame, baseInfo, 'diff', frameIsDip);
     } else {
-      drawIsolatedSingleStar(detailStarCtx, 180, item, v.relFlux, (idx + 1) / visits.length, true, v.repIdx);
-      if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'VISUALIZATION (NO FRAME)';
+      paintDetailPixelGrid(detailStarCtx, 180, null, baseInfo, 'raw', false);
+      if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'NO REAL CUTOUT ARCHIVED';
       if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
     }
 
@@ -1847,12 +1914,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     // Proportional real-time cadence ruler
     renderCadenceRuler(item, idx, clockH);
 
-    // Highlight nearest filmstrip thumbnail
+    // Highlight filmstrip thumbnail matching the displayed real Roman F146 frame
+    const activeStripTargetIdx = resolvedFrame ? resolvedFrame.visitIdx : idx;
     let bestCell = null;
     let bestDist = Infinity;
     for (const s of t.detailStripCanvases) {
       s.cell.classList.remove('active');
-      const d = Math.abs(s.idx - idx);
+      const d = Math.abs(s.idx - activeStripTargetIdx);
       if (d < bestDist) { bestDist = d; bestCell = s.cell; }
     }
     if (bestCell) bestCell.classList.add('active');
