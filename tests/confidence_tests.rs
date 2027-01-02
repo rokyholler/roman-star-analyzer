@@ -3,8 +3,9 @@ use roman_star_analyzer::archive::{
     ARCHIVE_SCHEMA_VERSION,
 };
 use roman_star_analyzer::confidence::{
-    evaluate_mover_confidence, evaluate_new_source_confidence, evaluate_stellar_confidence,
-    Confidence, Disposition, ReasonCode, StellarConfidenceInput, CONFIDENCE_POLICY_VERSION,
+    evaluate_mover_confidence, evaluate_new_source_confidence,
+    evaluate_new_source_confidence_with_stamp, evaluate_stellar_confidence, Confidence,
+    Disposition, ReasonCode, StellarConfidenceInput, CONFIDENCE_POLICY_VERSION,
 };
 use roman_star_analyzer::planet::{DiscoveryGroup, PlanetAnalysis, TransitFit};
 use roman_star_analyzer::share::{build_community_inventory, VerificationReceipt};
@@ -193,6 +194,73 @@ fn confidence_engine_three_tier_boundaries_and_hard_vetoes() {
     assert_eq!(
         evaluate_new_source_confidence(6, 3, true, 0.12, 15.0, 0, 0.1).disposition,
         Disposition::InsufficientEvidence
+    );
+
+    // 8. New-source stamp artifact vetting: trailed spikes & negative dipoles -> VETOED
+    let trailed_morph = roman_star_analyzer::cutout::StampMorphology {
+        axis_ratio: 2.79,
+        trail_angle_deg: 46.1,
+        fwhm_major_px: 4.70,
+        fwhm_minor_px: 1.69,
+        trailed: true,
+    };
+    let clean_morph = roman_star_analyzer::cutout::StampMorphology {
+        axis_ratio: 1.25,
+        trail_angle_deg: 12.0,
+        fwhm_major_px: 1.85,
+        fwhm_minor_px: 1.48,
+        trailed: false,
+    };
+    let mut dipole_stamp = vec![0.0f32; 81];
+    dipole_stamp[40] = 80.0;
+    dipole_stamp[15] = -52.0;
+    let mut clean_stamp = vec![0.0f32; 81];
+    clean_stamp[40] = 80.0;
+    clean_stamp[15] = -2.0;
+    assert_eq!(
+        evaluate_new_source_confidence_with_stamp(
+            6,
+            6,
+            true,
+            0.15,
+            389.5,
+            2,
+            0.5,
+            Some(&trailed_morph),
+            &clean_stamp
+        )
+        .disposition,
+        Disposition::Vetoed
+    );
+    assert_eq!(
+        evaluate_new_source_confidence_with_stamp(
+            6,
+            6,
+            true,
+            0.15,
+            389.5,
+            2,
+            0.5,
+            Some(&clean_morph),
+            &dipole_stamp
+        )
+        .disposition,
+        Disposition::Vetoed
+    );
+    assert_eq!(
+        evaluate_new_source_confidence_with_stamp(
+            6,
+            6,
+            true,
+            0.15,
+            120.0,
+            6,
+            0.2,
+            Some(&clean_morph),
+            &clean_stamp
+        )
+        .disposition,
+        Disposition::Eligible(Confidence::High)
     );
 }
 

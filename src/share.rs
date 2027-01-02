@@ -2674,13 +2674,19 @@ fn load_valid_new_source_coords(shard: &VerifiedShard) -> Vec<(f64, f64)> {
     };
     let mut out = Vec::new();
     for cand in rep.transients {
+        if crate::confidence::is_new_source_stamp_artifact(
+            cand.morphology.as_ref(),
+            &cand.stamp_9x9,
+        ) {
+            continue;
+        }
         let conf_str = match cand
             .confidence
             .as_deref()
             .and_then(crate::confidence::Confidence::parse)
         {
             Some(c) => c.as_str().to_string(),
-            None => crate::confidence::evaluate_new_source_confidence(
+            None => crate::confidence::evaluate_new_source_confidence_with_stamp(
                 cand.matched_epochs,
                 cand.distinct_det_placements.unwrap_or(2),
                 cand.has_wcs,
@@ -2689,6 +2695,8 @@ fn load_valid_new_source_coords(shard: &VerifiedShard) -> Vec<(f64, f64)> {
                 cand.clean_stamp_count
                     .unwrap_or(usize::from(cand.stamp_9x9.len() == 81)),
                 cand.ref_flux,
+                cand.morphology.as_ref(),
+                &cand.stamp_9x9,
             )
             .confidence_label()
             .to_string(),
@@ -3699,6 +3707,12 @@ fn build_community_inventory_inner(
                             } else {
                                 crate::planet::NoveltyStatus::UnverifiedCatalogSkipped
                             };
+                            if crate::confidence::is_new_source_stamp_artifact(
+                                cand.morphology.as_ref(),
+                                &cand.stamp_9x9,
+                            ) {
+                                continue;
+                            }
                             let (tr_conf, tr_reasons, tr_pv) = match cand
                                 .confidence
                                 .as_deref()
@@ -3711,16 +3725,20 @@ fn build_community_inventory_inner(
                                         .unwrap_or(crate::confidence::CONFIDENCE_POLICY_VERSION),
                                 ),
                                 None => {
-                                    let dec = crate::confidence::evaluate_new_source_confidence(
-                                        cand.matched_epochs,
-                                        cand.distinct_det_placements.unwrap_or(2),
-                                        cand.has_wcs,
-                                        cand.pos_std_px,
-                                        cand.peak_snr,
-                                        cand.clean_stamp_count
-                                            .unwrap_or(usize::from(cand.stamp_9x9.len() == 81)),
-                                        cand.ref_flux,
-                                    );
+                                    let dec =
+                                        crate::confidence::evaluate_new_source_confidence_with_stamp(
+                                            cand.matched_epochs,
+                                            cand.distinct_det_placements.unwrap_or(2),
+                                            cand.has_wcs,
+                                            cand.pos_std_px,
+                                            cand.peak_snr,
+                                            cand.clean_stamp_count.unwrap_or(usize::from(
+                                                cand.stamp_9x9.len() == 81,
+                                            )),
+                                            cand.ref_flux,
+                                            cand.morphology.as_ref(),
+                                            &cand.stamp_9x9,
+                                        );
                                     (
                                         dec.confidence_label().to_string(),
                                         dec.reason_strings(),

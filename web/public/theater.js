@@ -117,11 +117,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const detailLoopToggleBtn = document.getElementById('detail-loop-toggle');
   const detailFilmstripEl = document.getElementById('detail-filmstrip');
   const detailLoopBoxEl = document.querySelector('#planet-popout .detail-loop-box');
+  const detailCadenceWrapEl = document.querySelector('#planet-popout .detail-cadence-wrap');
   const detailStripWrapEl = document.querySelector('#planet-popout .detail-strip-wrap');
   const popoutStatusBox = document.getElementById('popout-status-box');
   const detailMainPlotTitleEl = document.getElementById('detail-main-plot-title');
   const detailMainPlotLegendEl = document.getElementById('detail-main-plot-legend');
   const detailMainPlotStageEl = document.getElementById('detail-main-plot-stage');
+  const detailQcCardEl = document.querySelector('#planet-popout .qc-strip-card');
   const detailQcTitleEl = document.getElementById('detail-qc-title');
   const detailQcBadgeEl = document.getElementById('detail-qc-badge');
   const detailQcStageEl = document.getElementById('detail-qc-stage');
@@ -1122,12 +1124,17 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
 
     buildDetailFilmstrip(item);
-    // Hide the empty pixel-loop & filmstrip stage when a star genuinely has no archived 15x15 pixel cutouts
-    // (avoiding blank "NO EPOCH FRAME" boxes while explaining honestly why photometry-only stars lack raw stamps!)
+    // Hide the empty pixel-loop & filmstrip stage when a discovery genuinely has no archived pixel cutouts,
+    // while ALWAYS showing single-epoch 9x9 Roman F146 difference cutouts for new-source transients!
     const hasMoverMovie = Boolean(item?.moverMovie && Array.isArray(item.moverMovie.frames) && item.moverMovie.frames.length >= 2);
-    const hasRealFrames = Boolean(t.detailBaselineCache?.hasReal) || hasMoverMovie;
+    const singleSz = Number(item?.stampSize || 15);
+    const hasSingleStamp = Array.isArray(item?.stamp) && item.stamp.length === singleSz * singleSz;
+    const hasRealFrames = Boolean(t.detailBaselineCache?.hasReal) || hasMoverMovie || hasSingleStamp;
+    const hasMultiFrameStrip = Boolean(t.detailBaselineCache?.hasReal) || hasMoverMovie;
     if (detailLoopBoxEl) detailLoopBoxEl.hidden = !hasRealFrames;
-    if (detailStripWrapEl) detailStripWrapEl.hidden = !hasRealFrames;
+    if (detailStripWrapEl) detailStripWrapEl.hidden = !hasMultiFrameStrip;
+    if (detailCadenceWrapEl) detailCadenceWrapEl.hidden = !hasMultiFrameStrip;
+    if (detailLoopToggleBtn) detailLoopToggleBtn.hidden = !hasMultiFrameStrip;
     if (!hasRealFrames && popoutStatusBox && !item.hasNativeCutout) {
       const note = document.createElement('p');
       note.style.cssText = 'margin:8px 0 0;font-size:11.5px;color:var(--tertiary);';
@@ -1784,9 +1791,66 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     `;
   }
 
+  function buildTransientPsfProfileSvg(item) {
+    const sz = Number(item?.stampSize || 9);
+    const stamp = Array.isArray(item?.stamp) ? item.stamp : [];
+    if (stamp.length !== sz * sz || sz < 3) {
+      return `<div style="padding:24px 18px;text-align:center;color:#989DA8;font-size:13px;">${escapeHtml(item.summary || 'Per-epoch photometry available in the full region scan.')}</div>`;
+    }
+    const mid = Math.floor(sz / 2);
+    const xSlice = [];
+    const ySlice = [];
+    for (let i = 0; i < sz; i++) {
+      xSlice.push(Number(stamp[mid * sz + i] || 0));
+      ySlice.push(Number(stamp[i * sz + mid] || 0));
+    }
+    const allVals = [...xSlice, ...ySlice, 0];
+    const maxV = Math.max(1, ...allVals) * 1.12;
+    const minV = Math.min(0, ...allVals) - maxV * 0.08;
+    const spanV = Math.max(1e-6, maxV - minV);
+
+    const W = 500, H = 192;
+    const padL = 52, padR = 18, padT = 16, padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const mapX = (i) => padL + (i / (sz - 1)) * plotW;
+    const mapY = (v) => padT + ((maxV - v) / spanV) * plotH;
+    const zeroY = mapY(0);
+
+    const pathFor = (arr) => arr.map((v, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i).toFixed(1)} ${mapY(v).toFixed(1)}`).join(' ');
+    const dotsFor = (arr, col) => arr.map((v, i) => `<circle cx="${mapX(i).toFixed(1)}" cy="${mapY(v).toFixed(1)}" r="3.2" fill="${col}" stroke="#06080D" stroke-width="1" />`).join('');
+
+    const peak = Math.max(...stamp.map((v) => Number(v || 0)));
+    const trough = Math.min(...stamp.map((v) => Number(v || 0)));
+    const negPct = peak > 0 ? Math.max(0, (-trough / peak) * 100) : 0;
+    const halfArcsec = ((sz - 1) * 0.5 * 0.11).toFixed(2);
+    const morphNote = item.morphology
+      ? `Axis ${Number(item.morphology.axisRatio || 0).toFixed(2)} · FWHM ${Number(item.morphology.fwhmMajorPx || 0).toFixed(2)} px · Dipole ${negPct.toFixed(1)}%`
+      : `Peak ${peak.toFixed(1)} DN · Dipole ${negPct.toFixed(1)}%`;
+
+    return `
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.16)" />
+        <line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${W - padR}" y2="${zeroY.toFixed(1)}" stroke="rgba(255,255,255,0.22)" stroke-dasharray="3 3" />
+        <line x1="${mapX(mid).toFixed(1)}" y1="${padT}" x2="${mapX(mid).toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.10)" />
+        <path d="${pathFor(xSlice)}" fill="none" stroke="#7ce2b2" stroke-width="2.2" />
+        <path d="${pathFor(ySlice)}" fill="none" stroke="#5bc5ff" stroke-width="2.0" stroke-dasharray="5 3" />
+        ${dotsFor(xSlice, '#7ce2b2')}
+        ${dotsFor(ySlice, '#5bc5ff')}
+        <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="#989DA8" font-size="9.5">${maxV.toFixed(0)}</text>
+        <text x="${padL - 6}" y="${(zeroY + 3).toFixed(1)}" text-anchor="end" fill="#989DA8" font-size="9.5">0</text>
+        <text x="${padL}" y="${H - 14}" fill="#989DA8" font-size="9.5">−${halfArcsec}″</text>
+        <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 14}" text-anchor="middle" fill="#cbd5e1" font-size="9.5">${escapeHtml(morphNote)}</text>
+        <text x="${W - padR}" y="${H - 14}" text-anchor="end" fill="#989DA8" font-size="9.5">+${halfArcsec}″</text>
+        <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 2}" text-anchor="middle" fill="#7888a3" font-size="8.5">${escapeHtml(item.summary || '')}</text>
+      </svg>
+    `;
+  }
+
   function renderDetailFrame(item, visitIdx, clockHoursOverride = null) {
     const isMover = item?.kind === 'mover' || item?.discoveryGroup === 'solar_system_mover' || item?.detectionTier === 'solar_system_mover';
     if (isMover) {
+      if (detailQcCardEl) detailQcCardEl.hidden = false;
       const movie = item?.moverMovie && Array.isArray(item.moverMovie.frames) && item.moverMovie.frames.length >= 2
         ? item.moverMovie
         : null;
@@ -1831,33 +1895,51 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
     const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
     if (visits.length === 0) {
+      const sz = Number(item?.stampSize || 9);
       const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, []);
-      if (Array.isArray(item?.stamp) && item.stamp.length === baseInfo.sz * baseInfo.sz) {
+      const hasStamp = Array.isArray(item?.stamp) && item.stamp.length === sz * sz;
+      if (hasStamp) {
+        const peakPos = Math.max(1e-6, ...item.stamp.map((x) => Math.max(0, Number(x || 0))));
+        const maxAbs = Math.max(1e-6, ...item.stamp.map((x) => Math.abs(Number(x || 0))));
         const singleInfo = {
           ...baseInfo,
-          peakRef: Math.max(1e-6, ...item.stamp.map((x) => Math.max(0, Number(x || 0)))),
+          sz,
+          baseFrame: new Array(sz * sz).fill(0),
+          peakRef: peakPos,
+          diffScale: Math.max(4.0, maxAbs * 0.85),
         };
         paintDetailPixelGrid(detailStarCtx, 180, item.stamp, singleInfo, 'raw', false);
-        if (detailRawCaptionEl) detailRawCaptionEl.textContent = `ROMAN F146 · ${baseInfo.sz}×${baseInfo.sz} px`;
+        if (detailRawCaptionEl) detailRawCaptionEl.textContent = `ROMAN F146 · ${sz}×${sz} px (PEAK DIFF)`;
+        if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, item.stamp, singleInfo, 'diff', false);
       } else {
         paintDetailPixelGrid(detailStarCtx, 180, null, baseInfo, 'raw', false);
-        if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'METADATA ONLY (THIN SHARD)';
+        if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'NO REAL CUTOUT ARCHIVED';
+        if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
       }
-      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
-      if (detailClockEl) detailClockEl.textContent = `${item.epochCount || 0} epochs`;
-      detailLoopEpochEl.textContent = item.signalBadge || `${item.epochCount || 0} epochs`;
-      detailLoopFluxEl.textContent = item.peakPctChange ? `ΔFlux: ${item.isDip ? '−' : '+'}${item.peakPctChange}%` : (item.speedArcsecHr ? `${Number(item.speedArcsecHr).toFixed(1)}"/hr` : '—');
-      detailLoopShiftEl.textContent = `Δr: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+      if (detailClockEl) detailClockEl.textContent = `${item.epochCount || 0} matched epochs`;
+      detailLoopEpochEl.textContent = item.signalBadge || `${item.archiveName || 'Roman F146'}`;
+      detailLoopFluxEl.textContent = item.algoMetrics?.medianSnr ? `Peak SNR: ${item.algoMetrics.medianSnr}σ` : '—';
+      detailLoopShiftEl.textContent = `Scatter Δr: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
       if (detailCadenceSvg) detailCadenceSvg.innerHTML = '';
-      if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = 'Discovery Summary';
-      if (detailMainPlotLegendEl) detailMainPlotLegendEl.textContent = `${item.archiveName || 'Roman shard'} · ${item.epochCount || 0} epochs`;
-      if (detailMainPlotStageEl) {
-        detailMainPlotStageEl.innerHTML = `<div style="padding:28px 18px;text-align:center;color:#989DA8;font-size:13px;">${escapeHtml(item.summary || 'Per-epoch photometry available in the full region scan.')}</div>`;
+      if (detailMainPlotTitleEl) {
+        detailMainPlotTitleEl.textContent = hasStamp
+          ? `Roman F146 ${sz}×${sz} PSF Cross-Section (Difference Cutout)`
+          : 'Discovery Summary';
       }
-      if (detailQcBadgeEl) detailQcBadgeEl.textContent = item.confidence ? `${item.confidence} CONF` : 'Summary';
+      if (detailMainPlotLegendEl) {
+        detailMainPlotLegendEl.innerHTML = hasStamp
+          ? '<span><i class="pleg-dot" style="background:#7ce2b2;"></i>X-cut</span><span><i class="pleg-model" style="background:#5bc5ff;"></i>Y-cut</span>'
+          : `${escapeHtml(item.archiveName || 'Roman shard')} · ${item.epochCount || 0} epochs`;
+      }
+      if (detailMainPlotStageEl) {
+        detailMainPlotStageEl.innerHTML = buildTransientPsfProfileSvg(item);
+      }
+      // Hide empty QC control card for blank-sky transients without comparison star light curves
+      if (detailQcCardEl) detailQcCardEl.hidden = true;
       if (detailQcStageEl) detailQcStageEl.innerHTML = '';
       return;
     }
+    if (detailQcCardEl) detailQcCardEl.hidden = false;
     const idx = Math.max(0, Math.min(visits.length - 1, visitIdx));
     const v = visits[idx];
     const clockH = clockHoursOverride !== null ? clockHoursOverride : Number(v.hours || 0);

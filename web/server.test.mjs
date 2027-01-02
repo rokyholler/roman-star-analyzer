@@ -388,6 +388,10 @@ test('theater.js avoids cross-module state ReferenceError and never labels missi
     false,
     'buildDetailFilmstrip must only show genuine archived Roman F146 cutouts (no placeholder orbs)'
   );
+  assert.ok(
+    src.includes('function buildTransientPsfProfileSvg(') && src.includes('if (detailQcCardEl) detailQcCardEl.hidden = true;'),
+    'new-source transient detail cards must show real 9x9 PSF cross-section + cutout and hide empty QC box'
+  );
 });
 
 test('7-group Discovery Ledger supports movers, transients, evidence badges, and groupCounts', () => {

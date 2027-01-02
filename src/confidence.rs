@@ -644,6 +644,62 @@ pub fn evaluate_mover_confidence(
     }
 }
 
+/// Returns `true` when a stationary new-source transient stamp shows diffraction-spike /
+/// persistence-trail elongation (`trailed`, `axis_ratio > 2.0`, `fwhm_major_px > 3.5`) or a
+/// bright-star subtraction dipole (`-min / max > 0.35` in its `9×9` difference cutout).
+pub fn is_new_source_stamp_artifact(
+    morphology: Option<&crate::cutout::StampMorphology>,
+    stamp_9x9: &[f32],
+) -> bool {
+    if let Some(m) = morphology {
+        if m.trailed || m.axis_ratio > 2.0 || m.fwhm_major_px > 3.5 {
+            return true;
+        }
+    }
+    if !stamp_9x9.is_empty() {
+        let peak = stamp_9x9.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let trough = stamp_9x9.iter().copied().fold(f32::INFINITY, f32::min);
+        if !peak.is_finite() || !trough.is_finite() || peak <= 0.0 || (-trough / peak) > 0.35 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Authoritative 3-tier confidence evaluator for stationary new-source transients (Group 3)
+/// including stamp PSF morphology and subtraction-dipole artifact vetting.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_new_source_confidence_with_stamp(
+    matched_epochs: usize,
+    distinct_det_placements: usize,
+    has_wcs: bool,
+    pos_std_px: f64,
+    peak_snr: f64,
+    clean_stamps: usize,
+    ref_flux: f64,
+    morphology: Option<&crate::cutout::StampMorphology>,
+    stamp_9x9: &[f32],
+) -> ConfidenceDecision {
+    if is_new_source_stamp_artifact(morphology, stamp_9x9) {
+        return ConfidenceDecision {
+            disposition: Disposition::Vetoed,
+            reasons: vec![ReasonCode::StampArtifact],
+            clean_epochs: matched_epochs,
+            evidence_epochs: matched_epochs,
+            policy_version: CONFIDENCE_POLICY_VERSION,
+        };
+    }
+    evaluate_new_source_confidence(
+        matched_epochs,
+        distinct_det_placements,
+        has_wcs,
+        pos_std_px,
+        peak_snr,
+        clean_stamps,
+        ref_flux,
+    )
+}
+
 /// Authoritative 3-tier confidence evaluator for stationary new-source transients (Group 3).
 pub fn evaluate_new_source_confidence(
     matched_epochs: usize,

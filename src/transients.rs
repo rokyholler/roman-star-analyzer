@@ -3116,7 +3116,8 @@ pub fn find_new_source_transients(
         cl.fluxes.sort_by(|a, b| a.total_cmp(b));
         cl.ref_fluxes.sort_by(|a, b| a.total_cmp(b));
         let med_ref_flux = cl.ref_fluxes[cl.ref_fluxes.len() / 2];
-        let conf_dec = crate::confidence::evaluate_new_source_confidence(
+        let morphology = measure_stamp_morphology(&cl.best_stamp);
+        let conf_dec = crate::confidence::evaluate_new_source_confidence_with_stamp(
             cl.epochs.len(),
             distinct_det_placements,
             cl.all_wcs,
@@ -3124,6 +3125,8 @@ pub fn find_new_source_transients(
             cl.peak_snr,
             cl.clean_stamp_count,
             med_ref_flux,
+            morphology.as_ref(),
+            &cl.best_stamp,
         );
         let first_ei = cl.epochs[0];
         let last_ei = *cl.epochs.last().unwrap();
@@ -3171,7 +3174,7 @@ pub fn find_new_source_transients(
             confidence: Some(conf_dec.confidence_label().to_string()),
             confidence_reasons: conf_dec.reason_strings(),
             confidence_policy_version: Some(conf_dec.policy_version),
-            morphology: measure_stamp_morphology(&cl.best_stamp),
+            morphology,
             forced_light_curve: Vec::new(),
             stamp_9x9: cl.best_stamp,
         });
